@@ -1,0 +1,19 @@
+# Binaries & build outputs
+wtune
+warp-tuner
+*.exe
+*.dll
+*.so
+*.dylib
+*.sha256
+dist/
+coverage.out
+
+# Editor & OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.idea/
+.vscode/
