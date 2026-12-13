@@ -43,8 +43,9 @@ Start with the defaults, then adjust flags as needed:
 > **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and comply with their terms of service.
 
 # Browse flags
-
-```./wtune help all
+See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run:
+```
+./wtune help all
 ./wtune help stage1
 ./wtune help stage2
 ./wtune help apply 
