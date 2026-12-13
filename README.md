@@ -12,7 +12,7 @@ Default WARP endpoints are often congested, rate-limited, or outright broken beh
 - **Loss, RTT & Jitter Ranking:** Ranks endpoints by packet loss, latency, and jitter instead of ping alone.
 - **Stage 1 Cache:** Caches scan results for 15 minutes (`~/.cache/warp-tuner/stage1.json`) for inspection and to skip re-scanning for Stage 2.
 - **Safe by Default:** Leaves WireGuard configs alone unless you run with `--apply` and `sudo`.
-- **Configurable CLI Flags:** Tune probing, filtering, MTU/colo selection, output logs, and applying changes. See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run `./wtune help all` in the CLI.
+- **Configurable CLI Flags:** Tune probing, filtering, MTU/colo selection, output logs, and applying changes. See [FLAGS](FLAGS.md) for all flags, defaults, and examples, or run `./wtune help all` in the CLI.
 
 ---
 
@@ -43,7 +43,7 @@ Start with the defaults, then adjust flags as needed:
 > **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and comply with their terms of service.
 
 # Browse flags
-See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run:
+See [FLAGS](FLAGS.md) for all flags, defaults, and examples, or run:
 ```
 ./wtune help all
 ./wtune help stage1
