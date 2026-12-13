@@ -40,8 +40,6 @@ Start with the defaults, then adjust flags as needed:
 ```bash
 ./wtune
 ```
-> **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and comply with their terms of service.
-
 # Browse flags
 See [FLAGS](FLAGS.md) for all flags, defaults, and examples, or run:
 ```
