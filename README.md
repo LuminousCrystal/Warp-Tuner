@@ -35,7 +35,6 @@ Default WARP endpoints are often congested, rate-limited, or outright broken beh
 
 Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`. Start with the defaults, then adjust flags as needed:
 Make sure you have a WireGuard WARP config ready before running wtune (for example, generated with WGCF), along with the required runtime tools installed:
-Additionally you will need: 
   ~~~
     WireGuard tools (wg-quick)
     iproute2 (ip)
