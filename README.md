@@ -56,9 +56,8 @@ See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run:
 Requires Go 1.21+.
 
 ```bash
-git clone [https://github.com/](https://github.com/)<your-username>/warp-tuner-go.git
-cd warp-tuner-go
+git clone https://github.com/LuminousCrystal/Warp-Tuner.git
+cd Warp-Tuner
 go build -o wtune
 ```
-
 > **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and within their terms of service.
