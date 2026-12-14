@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"bufio"
+	"os/user"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
@@ -322,10 +324,195 @@ func parseMTUList(raw string) []int {
 	return out
 }
 
+func candidateHomeDirs() []string {
+	var dirs []string
+	seen := map[string]struct{}{}
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		clean := filepath.Clean(p)
+		if _, ok := seen[clean]; !ok {
+			seen[clean] = struct{}{}
+			dirs = append(dirs, clean)
+		}
+	}
+
+	if h, err := os.UserHomeDir(); err == nil {
+		add(h)
+	}
+	add(os.Getenv("HOME"))
+
+	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
+		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
+			add(u.HomeDir)
+		}
+		add(filepath.Join("/home", sudoUser))
+	}
+
+	return dirs
+}
+
+func defaultWGConfigPath() string {
+	if envPath := strings.TrimSpace(os.Getenv("WGCF_PROFILE")); envPath != "" {
+		return envPath
+	}
+
+	var candidates []string
+	for _, home := range candidateHomeDirs() {
+		candidates = append(candidates,
+			filepath.Join(home, "Wireguard", "wgcf-profile.conf"),
+			filepath.Join(home, "wireguard", "wgcf-profile.conf"),
+			filepath.Join(home, "wgcf-profile.conf"),
+			filepath.Join(home, ".config", "wireguard", "wgcf-profile.conf"),
+			filepath.Join(home, ".config", "wgcf", "wgcf-profile.conf"),
+		)
+	}
+	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+		candidates = append(candidates,
+			filepath.Join(cfgDir, "wireguard", "wgcf-profile.conf"),
+			filepath.Join(cfgDir, "wgcf", "wgcf-profile.conf"),
+		)
+	}
+	candidates = append(candidates,
+		"/etc/wireguard/wgcf-profile.conf",
+		"/etc/wireguard/warp.conf",
+	)
+
+	for _, p := range candidates {
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+
+	if len(candidates) > 0 {
+		return candidates[0]
+	}
+	return "wgcf-profile.conf"
+}
+
+func defaultOutputPath(filename string) string {
+	homes := candidateHomeDirs()
+	if len(homes) > 0 {
+		return filepath.Join(homes[0], "Wireguard", filename)
+	}
+	return filename
+}
+
+func findConfInDir(dir string) string {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return ""
+	}
+	preferred := []string{"wgcf-profile.conf", "warp.conf", "wg0.conf"}
+	for _, name := range preferred {
+		p := filepath.Join(dir, name)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			return p
+		}
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(strings.ToLower(e.Name()), ".conf") {
+			return filepath.Join(dir, e.Name())
+		}
+	}
+	return ""
+}
+
+func importWGCFDir(targetConf string) (string, error) {
+	reader := bufio.NewReader(os.Stdin)
+	fmt.Printf("\nNo wgcf .conf found at %s.\n", targetConf)
+	fmt.Print("Enter a WGCF directory or .conf path to import (or press Enter to cancel): ")
+	input, err := reader.ReadString('\n')
+	if err != nil {
+		return "", err
+	}
+	input = strings.TrimSpace(input)
+	if input == "" || strings.EqualFold(input, "n") || strings.EqualFold(input, "no") {
+		return "", fmt.Errorf("import skipped")
+	}
+
+	if strings.HasPrefix(input, "~/") {
+		if h, err := os.UserHomeDir(); err == nil {
+			input = filepath.Join(h, input[2:])
+		}
+	}
+	clean := filepath.Clean(input)
+
+	info, err := os.Stat(clean)
+	if err != nil {
+		return "", fmt.Errorf("path not found: %w", err)
+	}
+
+	var srcConf string
+	if !info.IsDir() {
+		srcConf = clean
+	} else {
+		srcConf = findConfInDir(clean)
+		if srcConf == "" {
+			wgcfBin, lookErr := exec.LookPath("wgcf")
+			if lookErr != nil {
+				return "", fmt.Errorf("no .conf found in %s and 'wgcf' is not in PATH", clean)
+			}
+			accountFile := filepath.Join(clean, "wgcf-account.toml")
+			if _, statErr := os.Stat(accountFile); os.IsNotExist(statErr) {
+				fmt.Printf("No wgcf-account.toml in %s. Register a new WARP account via wgcf? [y/N]: ", clean)
+				ans, _ := reader.ReadString('\n')
+				ans = strings.TrimSpace(ans)
+				if strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes") {
+					cmd := exec.Command(wgcfBin, "register", "--accept-tos")
+					cmd.Dir = clean
+					cmd.Stdout = os.Stdout
+					cmd.Stderr = os.Stderr
+					cmd.Stdin = os.Stdin
+					if err := cmd.Run(); err != nil {
+						return "", fmt.Errorf("wgcf register failed: %w", err)
+					}
+				} else {
+					return "", fmt.Errorf("no .conf or wgcf-account.toml in %s", clean)
+				}
+			}
+
+			fmt.Printf("Generating WireGuard profile in %s using wgcf...\n", clean)
+			genCmd := exec.Command(wgcfBin, "generate")
+			genCmd.Dir = clean
+			genCmd.Stdout = os.Stdout
+			genCmd.Stderr = os.Stderr
+			if err := genCmd.Run(); err != nil {
+				return "", fmt.Errorf("wgcf generate failed: %w", err)
+			}
+			srcConf = findConfInDir(clean)
+			if srcConf == "" {
+				return "", fmt.Errorf("wgcf generate finished but no .conf file was created in %s", clean)
+			}
+		}
+	}
+
+	raw, err := os.ReadFile(srcConf)
+	if err != nil {
+		return "", fmt.Errorf("failed reading %s: %w", srcConf, err)
+	}
+
+	if filepath.Clean(srcConf) != filepath.Clean(targetConf) {
+		if err := os.MkdirAll(filepath.Dir(targetConf), 0755); err != nil {
+			return "", fmt.Errorf("failed creating target dir: %w", err)
+		}
+		if err := os.WriteFile(targetConf, raw, 0600); err != nil {
+			return "", fmt.Errorf("failed writing %s: %w", targetConf, err)
+		}
+		fmt.Printf("[+] Imported %s -> %s\n", srcConf, targetConf)
+	}
+	return targetConf, nil
+}
+
 func main() {
 	rescan := flag.Bool("rescan", false, "force a fresh Stage 1 scan instead of reusing cached Stage 1 results")
 	defaultPortStr := "8854,4500,500,1701,2371,4233,2408,53,443"
-	confFile := flag.String("c", "/home/sybau/Wireguard/wgcf-profile.conf", "Path to wgcf .conf")
+	confFile := flag.String("c", defaultWGConfigPath(), "Path to wgcf .conf (auto-detected if omitted)")
 	ipFile := flag.String("ip-file", "", "Optional file containing IPs or CIDRs (one per line)")
 	ipv6Mode := flag.String("ipv6", "auto", "Include IPv6 WARP addresses/CIDRs: auto, true, or false")
 	ipCount := flag.Int("n", 150, "Number of WARP anycast IPs to sample")
@@ -356,8 +543,8 @@ func main() {
 	allowColoRaw := flag.String("allow-colo", "", "Comma-separated allowed colo codes")
 	denyColoRaw := flag.String("deny-colo", "", "Comma-separated denied colo codes")
 	geoFilterRaw := flag.String("geo-filter", "", "Comma-separated allowed country/loc or colo codes (e.g. PK)")
-	csvPath := flag.String("csv", "/home/sybau/Wireguard/warp_results.csv", "Output CSV path")
-	historyPath := flag.String("history-json", "/home/sybau/Wireguard/warp_history.json", "Persistent JSON history path across runs")
+	csvPath := flag.String("csv", defaultOutputPath("warp_results.csv"), "Output CSV path")
+	historyPath := flag.String("history-json", defaultOutputPath("warp_history.json"), "Persistent JSON history path across runs")
 	apply := flag.Bool("apply", false, "Apply winner to config and reload NetworkManager profile")
 	nmName := flag.String("nm-name", "Warp", "NetworkManager connection name")
 	if len(os.Args) > 1 && (os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-help") {
@@ -370,6 +557,16 @@ func main() {
 	}
 	flag.Usage = func() { printHelp("all") }
 	flag.Parse()
+
+	explicitConf := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "c" {
+			explicitConf = true
+		}
+	})
+	if !explicitConf {
+		*confFile = defaultWGConfigPath()
+	}
 
 	if *concurrency <= 0 || *attempts <= 0 || *probeTimeoutMs <= 0 || *probeIntervalMs < 0 || *dlMB <= 0 || *dlTimeout <= 0 || *maxTunnelTests < 0 || *topN < 0 || *tunnelRetries < 0 {
 		fmt.Fprintln(os.Stderr, "Error: numeric flags must be within valid positive/non-negative bounds")
@@ -393,6 +590,12 @@ func main() {
 	}
 
 	privKey, pubKey, currentEP, err := parseWGConfig(*confFile)
+	if err != nil && os.IsNotExist(err) {
+		if importedPath, impErr := importWGCFDir(*confFile); impErr == nil {
+			*confFile = importedPath
+			privKey, pubKey, currentEP, err = parseWGConfig(*confFile)
+		}
+	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		os.Exit(1)
