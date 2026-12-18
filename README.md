@@ -33,7 +33,10 @@ Default WARP endpoints are often congested, rate-limited, or outright broken beh
 
 ## Prerequisites & Recommended Usage
 
-Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`. Start with the defaults, then adjust flags as needed:
+> [!Important]
+> Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`. 
+
+ Start with the defaults, then adjust flags as needed:
 Make sure you have a WireGuard WARP config ready before running wtune (for example, generated with WGCF), along with the required runtime tools installed:
   ~~~
     WireGuard tools (wg-quick)
@@ -63,6 +66,8 @@ See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run:
 Requires Go 1.21+.
 
 ```bash
+
+mkdir -p /home/user/Wireguard && cd /home/user/Wireguard
 git clone https://github.com/LuminousCrystal/Warp-Tuner.git
 cd Warp-Tuner
 go build -o wtune
