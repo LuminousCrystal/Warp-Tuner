@@ -47,7 +47,7 @@ See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or simply run:
 
 ### Build from Source
 
-Requires Go 1.21+.
+Requires Go 1.26+.
 
 ```bash
 
