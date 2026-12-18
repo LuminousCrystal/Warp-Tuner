@@ -1,43 +1,27 @@
 # wtune
+> **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and within their terms of service.
 
-Warp Tuner is a Go CLI that scans, benchmarks, and applies optimal Cloudflare WARP WireGuard `IP:PORT` endpoints for your connection.
+Warp Tuner is a Go CLI that scans, benchmarks, and applies optimal Cloudflare WARP `IP:PORT` endpoints for your WireGuard connection.
 
-Default WARP endpoints are often congested, rate-limited, or outright broken behind restrictive ISPs. `wtune` tests potential endpoints directly, filters out packet loss and jitter, and caches Stage 1 results locally. It then runs tunnel and throughput checks in Stage 2, and only touches your WireGuard setup when you tell it to.
+Default WARP endpoints are often slow, congested, or outright blocked behind restrictive ISPs. `wtune` tests candidate endpoints directly, filters out packet loss, latency (RTT), and jitter.  It won't modify your WireGuard setup unless you explicitly run it with sudo and `--apply`.
 
 ---
 
-## Features
+## Features/How it works
 
-- **Two-Stage Probing:** Scans `IP:PORT` pairs in parallel first, then tests top picks for tunnel, MTU, colo/geo, and speed.
-- **Loss, RTT & Jitter Ranking:** Ranks endpoints by packet loss, latency, and jitter instead of ping alone.
-- **Stage 1 Cache:** Caches scan results for 15 minutes (`~/.cache/warp-tuner/stage1.json`) for inspection and to skip re-scanning for Stage 2.
-- **Safe by Default:** Leaves WireGuard configs alone unless you run with `--apply` and `sudo`.
+1. **Stage 1 (Endpoint Scan):** Scans `IP:PORT` pairs in parallel and ranks them by packet loss, latency, and jitter. Results are cached for 15 minutes at `~/.cache/warp-tuner/stage1.json` so you can inspect them or run Stage 2 without scanning again.
+2. **Stage 2 (Tunnel Check):** Tests the top candidates through an actual tunnel to verify connectivity, MTU, Cloudflare colo/location, and throughput.
+3. **Apply (Optional):** Updates your WireGuard configuration only when you run with `sudo` and `--apply`.
 - **Configurable CLI Flags:** Tune probing, filtering, MTU/colo selection, output logs, and applying changes. See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run `./wtune help all` in the CLI.
 
 ---
 
-## Who This Is For
-
-- **People on restrictive or heavily shaped ISPs** trying to find working endpoints, ports, or colos when default WARP routing drops packets or stalls.
-- **Linux users and self-hosters** dialing in lower latency, cleaner routing, or better throughput on WARP / WireGuard.
-- **Tinkerers** who want scriptable CLI control over probing, tunnel tests, MTU/geo filtering, and applying updates.
-
----
-
-## Where It Works
-
-- **OS:** Built in Go for **Linux**, where WireGuard interfaces, tunnel checks, and optional NetworkManager profiles are managed directly.
-- **Networks:** Works on standard connections as well as restrictive or filtered networks, with support for IPv6 and custom endpoint or location filters when default routes are blocked or slow.
-
----
-
-## Prerequisites & Recommended Usage
+## Prerequisites
 
 > [!Important]
 > Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`. 
 
- Start with the defaults, then adjust flags as needed:
-Make sure you have a WireGuard WARP config ready before running wtune (for example, generated with WGCF), along with the required runtime tools installed:
+Make sure you have the required runtime tools installed:
   ~~~
     WireGuard tools (wg-quick)
     iproute2 (ip)
@@ -45,13 +29,13 @@ Make sure you have a WireGuard WARP config ready before running wtune (for examp
     ping
     nmcli
   ~~~
-Start with the defaults, then adjust flags as needed:
 
-```bash
+# Browse flags & Recommended Usage
+Start with the defaults, then adjust flags as needed:
+```
 ./wtune
 ```
-# Browse flags
-See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or run:
+See [FLAGS.md](FLAGS.md) for all flags, defaults, and examples, or simply run:
 ```
 ./wtune help all
 ./wtune help stage1
@@ -67,9 +51,8 @@ Requires Go 1.21+.
 
 ```bash
 
-mkdir -p /home/user/Wireguard && cd /home/user/Wireguard
+mkdir -p ~/Wireguard && cd ~/Wireguard
 git clone https://github.com/LuminousCrystal/Warp-Tuner.git
 cd Warp-Tuner
 go build -o wtune
 ```
-> **Disclaimer**: This tool is not affiliated with or endorsed by Cloudflare. Please use it responsibly and within their terms of service.
