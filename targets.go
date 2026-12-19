@@ -31,7 +31,7 @@ var defaultPorts = []int{8854, 4500, 500, 1701, 2371, 4233, 2408, 53, 443}
 
 func resolveWarpHostIPs(host string, enableIPv6 bool) []string {
 	var out []string
-	seen := map[string]bool{}
+	seen := make(map[string]bool)
 	add := func(ip net.IP) {
 		if ip == nil {
 			return
@@ -77,7 +77,7 @@ func loadIPsFromFile(path string, enableIPv6 bool) ([]string, error) {
 	defer f.Close()
 
 	var out []string
-	seen := map[string]bool{}
+	seen := make(map[string]bool)
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
@@ -139,7 +139,7 @@ func expandCIDR(ipNet *net.IPNet, enableIPv6 bool, maxHosts int) []string {
 }
 
 func sampleIPs(cidrs []string, fileIPs []string, count int, pinned []string, enableIPv6 bool) []string {
-	pinnedSet := map[string]bool{}
+	pinnedSet := make(map[string]bool)
 	var result []string
 	for _, p := range pinned {
 		if p != "" && !pinnedSet[p] {
@@ -149,7 +149,7 @@ func sampleIPs(cidrs []string, fileIPs []string, count int, pinned []string, ena
 	}
 
 	var pool []string
-	seenPool := map[string]bool{}
+	seenPool := make(map[string]bool)
 	addCandidate := func(s string) {
 		if s != "" && !pinnedSet[s] && !seenPool[s] {
 			seenPool[s] = true
@@ -197,7 +197,7 @@ func incIP(ip net.IP) {
 
 func parsePorts(rawPorts, portRange string) ([]int, error) {
 	var ports []int
-	seen := map[int]bool{}
+	seen := make(map[int]bool)
 	for _, part := range strings.Split(rawPorts, ",") {
 		tok := strings.TrimSpace(part)
 		if tok == "" {
@@ -256,7 +256,7 @@ func buildPortDiscoveryCandidates(rawEndpoints string, ports []int, pinned, cidr
 	}
 
 	var out []ProbeResult
-	seen := map[string]bool{}
+	seen := make(map[string]bool)
 	for _, ip := range targetIPs {
 		for _, p := range ports {
 			ep := net.JoinHostPort(ip, strconv.Itoa(p))

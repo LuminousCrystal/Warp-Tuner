@@ -1,7 +1,6 @@
 package main
 
 import (
-	"os"
 	"context"
 	"crypto/rand"
 	"encoding/base64"
@@ -9,6 +8,7 @@ import (
 	"errors"
 	"math/big"
 	"net"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -268,7 +268,6 @@ func runStage1Scan(
 	enableIPv6 bool,
 	onProgress func(done, total, anyReplies int),
 ) ([]ProbeResult, int, error) {
-	bar := NewProgressBar(os.Stderr, "Stage 1", len(ips)*len(ports), 28)
 	shardCount := 4
 	if concurrency < 4 {
 		shardCount = 1
@@ -314,6 +313,8 @@ func runStage1Scan(
 			targets = append(targets, target{ip: ip, port: p})
 		}
 	}
+
+	bar := NewProgressBar(os.Stderr, "Stage 1", len(targets), 28)
 
 	sem := make(chan struct{}, concurrency)
 	var wg sync.WaitGroup
@@ -424,10 +425,9 @@ func runStage1Scan(
 					})
 				}
 			}
+			bar.Set(done)
 			if onProgress != nil {
 				onProgress(done, len(targets), anyReplies)
-			bar.Set(done)
-			bar.Set(done)
 			}
 			resMu.Unlock()
 		}(t)
@@ -444,6 +444,8 @@ func runStage1Scan(
 		}
 		return results[i].JitterMs < results[j].JitterMs
 	})
-	bar.Finish()
+	if ctx.Err() == nil {
+		bar.Finish()
+	}
 	return results, anyReplies, ctx.Err()
 }

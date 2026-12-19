@@ -4,27 +4,55 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
 type TunnelResult struct {
-	Endpoint      string
-	MTU           string
-	HandshakeRTT  float64
-	ProbeLossPct  float64
-	TunnelPingMs  float64
-	TunnelLossPct float64
-	DlMbps        float64
-	WarpStatus    string
-	Colo          string
-	Loc           string
-	StreamOK      bool
+	Endpoint      string  `json:"endpoint"`
+	MTU           string  `json:"mtu"`
+	HandshakeRTT  float64 `json:"handshake_rtt_ms"`
+	ProbeLossPct  float64 `json:"probe_loss_pct"`
+	TunnelPingMs  float64 `json:"tunnel_ping_ms"`
+	TunnelLossPct float64 `json:"tunnel_loss_pct"`
+	PingP50Ms     float64 `json:"ping_p50_ms,omitempty"`
+	PingP95Ms     float64 `json:"ping_p95_ms,omitempty"`
+	LoadedJitter  float64 `json:"loaded_jitter_ms,omitempty"`
+	DlMbps        float64 `json:"dl_mbps"`
+	UploadMbps    float64 `json:"upload_mbps,omitempty"`
+	WarpStatus    string  `json:"warp_status"`
+	Colo          string  `json:"colo"`
+	Loc           string  `json:"loc"`
+	StreamOK      bool    `json:"stream_ok"`
+	SoakOK        bool    `json:"soak_ok"`
+	SoakDrops     int     `json:"soak_drops,omitempty"`
+	StallDetected bool    `json:"stall_detected,omitempty"`
+	FailureReason string  `json:"failure_reason"`
+}
+
+type Stage2Options struct {
+	RunSpeed       bool
+	DLBytes        int64
+	DLTimeoutSec   int
+	Upload         bool
+	ULBytes        int64
+	ULTimeoutSec   int
+	UploadURL      string
+	LoadedPing     bool
+	SoakSec        int
+	SoakIntervalMs int
+	MTU            *int
+	AllowColos     map[string]bool
+	DenyColos      map[string]bool
+	GeoFilter      map[string]bool
+	Retries        int
 }
 
 func runCmd(timeout time.Duration, name string, args ...string) (string, int) {
@@ -68,8 +96,11 @@ func runCmdCtx(ctx context.Context, timeout time.Duration, name string, args ...
 }
 
 func cleanupStaleBenchInterface(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
 	if _, code := runCmdCtx(ctx, 3*time.Second, "ip", "link", "show", "dev", "wt_bench"); code == 0 {
-		fmt.Println("[!] Found leftover wt_bench interface from a previous run; cleaning up...")
+		fmt.Fprintln(os.Stderr, "[!] Found leftover wt_bench interface from a previous run; cleaning up...")
 		_, _ = runCmd(10*time.Second, "wg-quick", "down", "wt_bench")
 		_, _ = runCmd(5*time.Second, "ip", "link", "del", "dev", "wt_bench")
 	}
@@ -111,17 +142,103 @@ func buildBenchConf(baseText, endpoint string, mtu *int) string {
 	return text
 }
 
+func parseTraceKV(traceOut string) map[string]string {
+	kv := map[string]string{}
+	for _, line := range strings.Split(traceOut, "\n") {
+		if parts := strings.SplitN(strings.TrimSpace(line), "=", 2); len(parts) == 2 {
+			kv[parts[0]] = parts[1]
+		}
+	}
+	return kv
+}
+
+func samplePingStats(ctx context.Context, count int) (avgMs float64, lossPct float64, samples []float64) {
+	if count <= 0 {
+		count = 5
+	}
+	pingOut, _ := runCmdCtx(ctx, 12*time.Second, "ping", "-c", strconv.Itoa(count), "-i", "0.2", "-W", "2", "1.1.1.1")
+	lossPct = 100.0
+	reLoss := regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)%\s+packet loss`)
+	reTime := regexp.MustCompile(`time[=<]([0-9]+(?:\.[0-9]+)?)\s*ms`)
+	for _, line := range strings.Split(pingOut, "\n") {
+		if m := reLoss.FindStringSubmatch(line); len(m) == 2 {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				lossPct = v
+			}
+		}
+		if m := reTime.FindStringSubmatch(line); len(m) == 2 {
+			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
+				samples = append(samples, v)
+			}
+		}
+		if strings.Contains(line, "min/avg/max") {
+			eq := strings.Split(line, "=")
+			if len(eq) == 2 {
+				stats := strings.Split(strings.TrimSpace(strings.Fields(eq[1])[0]), "/")
+				if len(stats) >= 2 {
+					if v, err := strconv.ParseFloat(stats[1], 64); err == nil {
+						avgMs = v
+					}
+				}
+			}
+		}
+	}
+	if avgMs == 0 && len(samples) > 0 {
+		sum := 0.0
+		for _, s := range samples {
+			sum += s
+		}
+		avgMs = sum / float64(len(samples))
+	}
+	return avgMs, lossPct, samples
+}
+
+func percentileFloat(samples []float64, p float64) float64 {
+	if len(samples) == 0 {
+		return 0
+	}
+	cp := append([]float64(nil), samples...)
+	sort.Float64s(cp)
+	idx := int(math.Ceil(p*float64(len(cp)))) - 1
+	if idx < 0 {
+		idx = 0
+	}
+	if idx >= len(cp) {
+		idx = len(cp) - 1
+	}
+	return cp[idx]
+}
+
+func adjacentJitter(samples []float64) float64 {
+	if len(samples) < 2 {
+		return 0
+	}
+	sum := 0.0
+	for i := 1; i < len(samples); i++ {
+		sum += math.Abs(samples[i] - samples[i-1])
+	}
+	return sum / float64(len(samples)-1)
+}
+
+func sampleWGTransferBytes(ctx context.Context, iface string) (rx uint64, tx uint64) {
+	out, code := runCmdCtx(ctx, 3*time.Second, "wg", "show", iface, "transfer")
+	if code != 0 {
+		return 0, 0
+	}
+	fields := strings.Fields(strings.TrimSpace(out))
+	if len(fields) >= 3 {
+		rx, _ = strconv.ParseUint(fields[len(fields)-2], 10, 64)
+		tx, _ = strconv.ParseUint(fields[len(fields)-1], 10, 64)
+	}
+	return rx, tx
+}
+
 func benchmarkOnce(
 	ctx context.Context,
+	tm *TeardownManager,
 	baseText string,
 	cand ProbeResult,
-	runSpeed bool,
-	dlBytes int64,
-	dlTimeoutSec int,
-	mtu *int,
-	allowColos map[string]bool,
-	denyColos map[string]bool,
-	geoFilter map[string]bool,
+	opts Stage2Options,
 ) *TunnelResult {
 	if ctx.Err() != nil {
 		return nil
@@ -130,17 +247,23 @@ func benchmarkOnce(
 	if err != nil {
 		return nil
 	}
+	if tm != nil {
+		tm.TrackTempDir(tmpDir)
+	}
 	tmpConf := filepath.Join(tmpDir, "wt_bench.conf")
+	ifaceName := "wt_bench"
 	cleanup := func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+		defer cancel()
 		if ctx.Err() != nil {
-			fmt.Println("\n[!] Cleaning up temporary WireGuard interface...")
+			fmt.Fprintln(os.Stderr, "\n[!] Cleaning up temporary WireGuard interface...")
 		}
-		_, _ = runCmd(10*time.Second, "wg-quick", "down", tmpConf)
+		_, _ = runCmdCtx(cleanupCtx, 10*time.Second, "wg-quick", "down", tmpConf)
 		_ = os.RemoveAll(tmpDir)
 	}
 	defer cleanup()
 
-	if err := os.WriteFile(tmpConf, []byte(buildBenchConf(baseText, cand.Endpoint(), mtu)), 0600); err != nil {
+	if err := os.WriteFile(tmpConf, []byte(buildBenchConf(baseText, cand.Endpoint(), opts.MTU)), 0600); err != nil {
 		return nil
 	}
 
@@ -158,13 +281,7 @@ func benchmarkOnce(
 		return nil
 	}
 
-	kv := map[string]string{}
-	for _, line := range strings.Split(traceOut, "\n") {
-		if parts := strings.SplitN(strings.TrimSpace(line), "=", 2); len(parts) == 2 {
-			kv[parts[0]] = parts[1]
-		}
-	}
-
+	kv := parseTraceKV(traceOut)
 	warpStatus := kv["warp"]
 	colo := strings.ToUpper(kv["colo"])
 	if colo == "" {
@@ -178,62 +295,132 @@ func benchmarkOnce(
 	if warpStatus != "on" && warpStatus != "plus" {
 		return nil
 	}
-	if len(allowColos) > 0 && !allowColos[colo] {
+	if len(opts.AllowColos) > 0 && !opts.AllowColos[colo] {
 		return nil
 	}
-	if denyColos[colo] {
+	if opts.DenyColos[colo] {
 		return nil
 	}
-	if len(geoFilter) > 0 && !geoFilter[loc] && !geoFilter[colo] {
+	if len(opts.GeoFilter) > 0 && !opts.GeoFilter[loc] && !opts.GeoFilter[colo] {
 		return nil
 	}
 
-	pingOut, _ := runCmdCtx(ctx, 10*time.Second, "ping", "-c", "5", "-i", "0.2", "-W", "2", "1.1.1.1")
-	pingMs := cand.AvgRTTMs
-	pingLoss := 0.0
-	reLoss := regexp.MustCompile(`([0-9]+(?:\.[0-9]+)?)%\s+packet loss`)
-	for _, line := range strings.Split(pingOut, "\n") {
-		if m := reLoss.FindStringSubmatch(line); len(m) == 2 {
-			if v, err := strconv.ParseFloat(m[1], 64); err == nil {
-				pingLoss = v
-			}
-		}
-		if strings.Contains(line, "min/avg/max") {
-			eq := strings.Split(line, "=")
-			if len(eq) == 2 {
-				stats := strings.Split(strings.TrimSpace(strings.Fields(eq[1])[0]), "/")
-				if len(stats) >= 2 {
-					if v, err := strconv.ParseFloat(stats[1], 64); err == nil {
-						pingMs = v
-					}
+	pingMs, pingLoss, pingSamples := samplePingStats(ctx, 5)
+	if pingMs == 0 {
+		pingMs = cand.AvgRTTMs
+	}
+
+	dlMbps := 0.0
+	streamOK := pingLoss < 100.0
+	failureReason := "none"
+	if opts.RunSpeed && ctx.Err() == nil {
+		url := fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", opts.DLBytes)
+		dlOut, dlCode := runCmdCtx(
+			ctx,
+			time.Duration(opts.DLTimeoutSec+3)*time.Second,
+			"curl", "-s", "--connect-timeout", "5", "-m", strconv.Itoa(opts.DLTimeoutSec),
+			"-o", "/dev/null", "-w", "%{speed_download}|%{http_code}", url,
+		)
+		parts := strings.Split(strings.TrimSpace(dlOut), "|")
+		if dlCode != 0 || len(parts) < 2 {
+			streamOK = false
+			failureReason = "throughput_drop"
+		} else {
+			speedBps, parseErr := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
+			httpCode := strings.TrimSpace(parts[1])
+			if parseErr != nil || speedBps < 0 {
+				streamOK = false
+				failureReason = "throughput_drop"
+			} else {
+				dlMbps = (speedBps * 8.0) / 1_000_000.0
+				streamOK = strings.HasPrefix(httpCode, "2") && dlMbps > 0.1
+				if !streamOK {
+					failureReason = "throughput_drop"
 				}
 			}
 		}
 	}
 
-	dlMbps := 0.0
-	streamOK := pingLoss < 100.0
-	if runSpeed && ctx.Err() == nil {
-		url := fmt.Sprintf("https://speed.cloudflare.com/__down?bytes=%d", dlBytes)
-		dlOut, dlCode := runCmdCtx(
-			ctx,
-			time.Duration(dlTimeoutSec+3)*time.Second,
-			"curl", "-s", "--connect-timeout", "5", "-m", strconv.Itoa(dlTimeoutSec),
-			"-o", "/dev/null", "-w", "%{speed_download}|%{http_code}", url,
-		)
-		parts := strings.Split(strings.TrimSpace(dlOut), "|")
-		speedBps, _ := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64)
-		httpCode := ""
-		if len(parts) > 1 {
-			httpCode = strings.TrimSpace(parts[1])
+	var loadedSamples []float64
+	if opts.LoadedPing && ctx.Err() == nil {
+		_, _, loadedSamples = samplePingStats(ctx, 5)
+	}
+	allSamples := append(pingSamples, loadedSamples...)
+	p50 := percentileFloat(allSamples, 0.50)
+	p95 := percentileFloat(allSamples, 0.95)
+	loadedJitter := adjacentJitter(allSamples)
+
+	uploadMbps := 0.0
+	if opts.Upload && ctx.Err() == nil && opts.ULBytes > 0 {
+		ulURL := strings.TrimSpace(opts.UploadURL)
+		if ulURL == "" {
+			ulURL = "https://speed.cloudflare.com/__up"
 		}
-		dlMbps = (speedBps * 8.0) / 1_000_000.0
-		streamOK = dlCode == 0 && strings.HasPrefix(httpCode, "2") && dlMbps > 0.1
+		ulTimeout := opts.ULTimeoutSec
+		if ulTimeout <= 0 {
+			ulTimeout = 12
+		}
+		ulOut, ulCode := runCmdCtx(
+			ctx,
+			time.Duration(ulTimeout+3)*time.Second,
+			"curl", "-s", "--connect-timeout", "5", "-m", strconv.Itoa(ulTimeout),
+			"-X", "POST", "-T", "/dev/zero", "--max-filesize", strconv.FormatInt(opts.ULBytes, 10),
+			"-o", "/dev/null", "-w", "%{speed_upload}|%{http_code}", ulURL,
+		)
+		parts := strings.Split(strings.TrimSpace(ulOut), "|")
+		if ulCode == 0 && len(parts) >= 2 {
+			if bps, err := strconv.ParseFloat(strings.TrimSpace(parts[0]), 64); err == nil && bps > 0 {
+				uploadMbps = (bps * 8.0) / 1_000_000.0
+			}
+		}
+	}
+
+	soakOK := true
+	soakDrops := 0
+	stallDetected := false
+	if opts.SoakSec > 0 && ctx.Err() == nil {
+		intervalMs := opts.SoakIntervalMs
+		if intervalMs <= 0 {
+			intervalMs = 2000
+		}
+		deadline := time.Now().Add(time.Duration(opts.SoakSec) * time.Second)
+		prevRX, _ := sampleWGTransferBytes(ctx, ifaceName)
+		for time.Now().Before(deadline) && ctx.Err() == nil {
+			sleepDur := time.Duration(intervalMs) * time.Millisecond
+			remaining := time.Until(deadline)
+			if remaining < sleepDur {
+				sleepDur = remaining
+			}
+			select {
+			case <-time.After(sleepDur):
+			case <-ctx.Done():
+				break
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			_, _ = runCmdCtx(ctx, 3*time.Second, "wg", "show", ifaceName, "latest-handshakes")
+			chkOut, chkCode := runCmdCtx(ctx, 5*time.Second, "curl", "-s", "--connect-timeout", "3", "-m", "4", "https://www.cloudflare.com/cdn-cgi/trace")
+			curRX, _ := sampleWGTransferBytes(ctx, ifaceName)
+			if chkCode != 0 || !strings.Contains(chkOut, "warp=") {
+				soakDrops++
+				soakOK = false
+			}
+			if opts.RunSpeed && curRX == prevRX && chkCode != 0 {
+				stallDetected = true
+				soakOK = false
+			}
+			prevRX = curRX
+		}
+		if stallDetected || soakDrops > 0 {
+			streamOK = false
+			failureReason = "mid_soak_stall"
+		}
 	}
 
 	mtuStr := "auto"
-	if mtu != nil {
-		mtuStr = strconv.Itoa(*mtu)
+	if opts.MTU != nil {
+		mtuStr = strconv.Itoa(*opts.MTU)
 	}
 
 	return &TunnelResult{
@@ -243,27 +430,30 @@ func benchmarkOnce(
 		ProbeLossPct:  round1(cand.LossPct),
 		TunnelPingMs:  round2(pingMs),
 		TunnelLossPct: round1(pingLoss),
+		PingP50Ms:     round2(p50),
+		PingP95Ms:     round2(p95),
+		LoadedJitter:  round2(loadedJitter),
 		DlMbps:        round2(dlMbps),
+		UploadMbps:    round2(uploadMbps),
 		WarpStatus:    warpStatus,
 		Colo:          colo,
 		Loc:           loc,
 		StreamOK:      streamOK,
+		SoakOK:        soakOK,
+		SoakDrops:     soakDrops,
+		StallDetected: stallDetected,
+		FailureReason: failureReason,
 	}
 }
 
 func benchmarkSingleRun(
 	ctx context.Context,
+	tm *TeardownManager,
 	baseText string,
 	cand ProbeResult,
-	runSpeed bool,
-	dlBytes int64,
-	dlTimeoutSec int,
-	mtu *int,
-	allowColos map[string]bool,
-	denyColos map[string]bool,
-	geoFilter map[string]bool,
-	retries int,
+	opts Stage2Options,
 ) *TunnelResult {
+	retries := opts.Retries
 	if retries < 0 {
 		retries = 0
 	}
@@ -271,7 +461,7 @@ func benchmarkSingleRun(
 		if ctx.Err() != nil {
 			return nil
 		}
-		res := benchmarkOnce(ctx, baseText, cand, runSpeed, dlBytes, dlTimeoutSec, mtu, allowColos, denyColos, geoFilter)
+		res := benchmarkOnce(ctx, tm, baseText, cand, opts)
 		if res != nil {
 			return res
 		}

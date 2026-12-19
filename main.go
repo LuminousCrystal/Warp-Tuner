@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"encoding/csv"
 	"encoding/json"
@@ -8,8 +9,6 @@ import (
 	"fmt"
 	"net"
 	"os"
-	"bufio"
-	"os/user"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
@@ -238,22 +237,30 @@ func appendRunHistory(historyPath, sortBy string, results []TunnelResult) error 
 	return os.WriteFile(historyPath, encoded, 0600)
 }
 
-func applyWinner(confPath string, winner TunnelResult, setMTU bool, nmConn string) {
+func applyWinner(confPath string, winner TunnelResult, setMTU bool, nmConn string) bool {
 	rawBytes, err := os.ReadFile(confPath)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed reading %s: %v\n", confPath, err)
-		return
+		return false
 	}
-	bakPath := confPath + ".bak"
+
+	stamp := time.Now().UTC().Format("20060102T150405Z")
+	bakPath := fmt.Sprintf("%s.bak.%s", confPath, stamp)
+	if _, statErr := os.Stat(bakPath); statErr == nil {
+		bakPath = fmt.Sprintf("%s.bak.%s.%d", confPath, stamp, os.Getpid())
+	}
 	if err := os.WriteFile(bakPath, rawBytes, 0600); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Aborting apply: failed writing backup %s: %v\n", bakPath, err)
-		return
+		return false
 	}
 
 	reEP := regexp.MustCompile(`(?m)^\s*Endpoint\s*=.*$`)
 	updated := reEP.ReplaceAllString(string(rawBytes), "Endpoint = "+winner.Endpoint)
 	if setMTU {
-		if mVal, err := strconv.Atoi(winner.MTU); err == nil {
+		if strings.EqualFold(strings.TrimSpace(winner.MTU), "auto") || strings.TrimSpace(winner.MTU) == "" {
+			reMTU := regexp.MustCompile(`(?m)^\s*MTU\s*=.*\r?\n?`)
+			updated = reMTU.ReplaceAllString(updated, "")
+		} else if mVal, err := strconv.Atoi(winner.MTU); err == nil && mVal >= 576 && mVal <= 1500 {
 			reMTU := regexp.MustCompile(`(?m)^\s*MTU\s*=.*$`)
 			if reMTU.MatchString(updated) {
 				updated = reMTU.ReplaceAllString(updated, fmt.Sprintf("MTU = %d", mVal))
@@ -261,15 +268,17 @@ func applyWinner(confPath string, winner TunnelResult, setMTU bool, nmConn strin
 				reSec := regexp.MustCompile(`(?m)^(\[Interface\].*)$`)
 				updated = reSec.ReplaceAllString(updated, fmt.Sprintf("${1}\nMTU = %d", mVal))
 			}
+		} else {
+			fmt.Fprintf(os.Stderr, "[!] Skipping MTU update: invalid MTU %q\n", winner.MTU)
 		}
 	}
 	if err := os.WriteFile(confPath, []byte(updated), 0600); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed writing %s: %v\n", confPath, err)
-		return
+		return false
 	}
-	fmt.Printf("[+] Updated %s -> Endpoint = %s (backup: %s)\n", confPath, winner.Endpoint, bakPath)
+	fmt.Fprintf(os.Stderr, "[+] Updated %s -> Endpoint = %s (backup: %s)\n", confPath, winner.Endpoint, bakPath)
 
-	if nmConn != "" {
+	if nmConn != "" && nmConn != "warp" {
 		if _, code := runCmd(5*time.Second, "nmcli", "connection", "show", nmConn); code == 0 {
 			activeOut, _ := runCmd(5*time.Second, "nmcli", "-t", "-f", "NAME", "connection", "show", "--active")
 			wasActive := false
@@ -286,16 +295,25 @@ func applyWinner(confPath string, winner TunnelResult, setMTU bool, nmConn strin
 				if wasActive {
 					_, _ = runCmd(15*time.Second, "nmcli", "connection", "up", nmConn)
 				}
-				fmt.Printf("[+] Reloaded existing NetworkManager profile '%s'\n", nmConn)
+				fmt.Fprintf(os.Stderr, "[+] Reloaded existing NetworkManager profile '%s'\n", nmConn)
 			}
 		} else {
+			stem := strings.TrimSuffix(filepath.Base(confPath), filepath.Ext(confPath))
+			if stem == nmConn {
+				fmt.Fprintf(os.Stderr, "[!] Skipping nmcli import: profile name '%s' collides with config filename stem\n", nmConn)
+				return false
+			}
+			if _, existingCode := runCmd(5*time.Second, "nmcli", "connection", "show", stem); existingCode == 0 {
+				fmt.Fprintf(os.Stderr, "[!] Skipping nmcli import: existing profile '%s' collides with config stem\n", stem)
+				return false
+			}
 			if _, impCode := runCmd(10*time.Second, "nmcli", "connection", "import", "type", "wireguard", "file", confPath); impCode == 0 {
-				stem := strings.TrimSuffix(filepath.Base(confPath), filepath.Ext(confPath))
 				_, _ = runCmd(10*time.Second, "nmcli", "connection", "modify", stem, "connection.id", nmConn)
-				fmt.Printf("[+] Imported new NetworkManager profile '%s'\n", nmConn)
+				fmt.Fprintf(os.Stderr, "[+] Imported new NetworkManager profile '%s'\n", nmConn)
 			}
 		}
 	}
+	return true
 }
 
 func parseCSVSet(raw string, upper bool) map[string]bool {
@@ -324,82 +342,6 @@ func parseMTUList(raw string) []int {
 	return out
 }
 
-func candidateHomeDirs() []string {
-	var dirs []string
-	seen := map[string]struct{}{}
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p == "" {
-			return
-		}
-		clean := filepath.Clean(p)
-		if _, ok := seen[clean]; !ok {
-			seen[clean] = struct{}{}
-			dirs = append(dirs, clean)
-		}
-	}
-
-	if h, err := os.UserHomeDir(); err == nil {
-		add(h)
-	}
-	add(os.Getenv("HOME"))
-
-	if sudoUser := strings.TrimSpace(os.Getenv("SUDO_USER")); sudoUser != "" && sudoUser != "root" {
-		if u, err := user.Lookup(sudoUser); err == nil && u.HomeDir != "" {
-			add(u.HomeDir)
-		}
-		add(filepath.Join("/home", sudoUser))
-	}
-
-	return dirs
-}
-
-func defaultWGConfigPath() string {
-	if envPath := strings.TrimSpace(os.Getenv("WGCF_PROFILE")); envPath != "" {
-		return envPath
-	}
-
-	var candidates []string
-	for _, home := range candidateHomeDirs() {
-		candidates = append(candidates,
-			filepath.Join(home, "Wireguard", "wgcf-profile.conf"),
-			filepath.Join(home, "wireguard", "wgcf-profile.conf"),
-			filepath.Join(home, "wgcf-profile.conf"),
-			filepath.Join(home, ".config", "wireguard", "wgcf-profile.conf"),
-			filepath.Join(home, ".config", "wgcf", "wgcf-profile.conf"),
-		)
-	}
-	if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
-		candidates = append(candidates,
-			filepath.Join(cfgDir, "wireguard", "wgcf-profile.conf"),
-			filepath.Join(cfgDir, "wgcf", "wgcf-profile.conf"),
-		)
-	}
-	candidates = append(candidates,
-		"/etc/wireguard/wgcf-profile.conf",
-		"/etc/wireguard/warp.conf",
-	)
-
-	for _, p := range candidates {
-		if info, err := os.Stat(p); err == nil && !info.IsDir() {
-			return p
-		}
-	}
-
-	if len(candidates) > 0 {
-		return candidates[0]
-	}
-	return "wgcf-profile.conf"
-}
-
-func defaultOutputPath(filename string) string {
-	homes := candidateHomeDirs()
-	if len(homes) > 0 {
-		return filepath.Join(homes[0], "Wireguard", filename)
-	}
-	return filename
-}
-
 func findConfInDir(dir string) string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -425,8 +367,8 @@ func findConfInDir(dir string) string {
 
 func importWGCFDir(targetConf string) (string, error) {
 	reader := bufio.NewReader(os.Stdin)
-	fmt.Printf("\nNo wgcf .conf found at %s.\n", targetConf)
-	fmt.Print("Enter a WGCF directory or .conf path to import (or press Enter to cancel): ")
+	fmt.Fprintf(os.Stderr, "\nNo wgcf .conf found at %s.\n", targetConf)
+	fmt.Fprint(os.Stderr, "Enter a WGCF directory or .conf path to import (or press Enter to cancel): ")
 	input, err := reader.ReadString('\n')
 	if err != nil {
 		return "", err
@@ -437,9 +379,8 @@ func importWGCFDir(targetConf string) (string, error) {
 	}
 
 	if strings.HasPrefix(input, "~/") {
-		if h, err := os.UserHomeDir(); err == nil {
-			input = filepath.Join(h, input[2:])
-		}
+		dirs := resolveUserDirs()
+		input = filepath.Join(dirs.Home, input[2:])
 	}
 	clean := filepath.Clean(input)
 
@@ -460,13 +401,13 @@ func importWGCFDir(targetConf string) (string, error) {
 			}
 			accountFile := filepath.Join(clean, "wgcf-account.toml")
 			if _, statErr := os.Stat(accountFile); os.IsNotExist(statErr) {
-				fmt.Printf("No wgcf-account.toml in %s. Register a new WARP account via wgcf? [y/N]: ", clean)
+				fmt.Fprintf(os.Stderr, "No wgcf-account.toml in %s. Register a new WARP account via wgcf? [y/N]: ", clean)
 				ans, _ := reader.ReadString('\n')
 				ans = strings.TrimSpace(ans)
 				if strings.EqualFold(ans, "y") || strings.EqualFold(ans, "yes") {
 					cmd := exec.Command(wgcfBin, "register", "--accept-tos")
 					cmd.Dir = clean
-					cmd.Stdout = os.Stdout
+					cmd.Stdout = os.Stderr
 					cmd.Stderr = os.Stderr
 					cmd.Stdin = os.Stdin
 					if err := cmd.Run(); err != nil {
@@ -477,10 +418,10 @@ func importWGCFDir(targetConf string) (string, error) {
 				}
 			}
 
-			fmt.Printf("Generating WireGuard profile in %s using wgcf...\n", clean)
+			fmt.Fprintf(os.Stderr, "Generating WireGuard profile in %s using wgcf...\n", clean)
 			genCmd := exec.Command(wgcfBin, "generate")
 			genCmd.Dir = clean
-			genCmd.Stdout = os.Stdout
+			genCmd.Stdout = os.Stderr
 			genCmd.Stderr = os.Stderr
 			if err := genCmd.Run(); err != nil {
 				return "", fmt.Errorf("wgcf generate failed: %w", err)
@@ -504,12 +445,39 @@ func importWGCFDir(targetConf string) (string, error) {
 		if err := os.WriteFile(targetConf, raw, 0600); err != nil {
 			return "", fmt.Errorf("failed writing %s: %w", targetConf, err)
 		}
-		fmt.Printf("[+] Imported %s -> %s\n", srcConf, targetConf)
+		fmt.Fprintf(os.Stderr, "[+] Imported %s -> %s\n", srcConf, targetConf)
 	}
 	return targetConf, nil
 }
 
+func runDoctorSubcommand(args []string) int {
+	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
+	defaultConf := defaultWGConfigPath()
+	confFile := fs.String("c", defaultConf, "Path to wgcf .conf")
+	ipv6Mode := fs.String("ipv6", "auto", "Include IPv6 WARP addresses/CIDRs: auto, true, or false")
+	nmName := fs.String("nm-name", "Warp", "NetworkManager connection name")
+	format := fs.String("format", "table", "Output format: table or json")
+	_ = fs.Parse(args)
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	report := RunDoctor(ctx, SystemDoctorRunner{}, *confFile, *ipv6Mode, *nmName)
+	if err := RenderDoctorReport(report, *format, os.Stdout, os.Stderr); err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+	if !report.OK {
+		return 1
+	}
+	return 0
+}
+
 func main() {
+	if len(os.Args) > 1 && os.Args[1] == "doctor" {
+		os.Exit(runDoctorSubcommand(os.Args[2:]))
+	}
+
 	rescan := flag.Bool("rescan", false, "force a fresh Stage 1 scan instead of reusing cached Stage 1 results")
 	defaultPortStr := "8854,4500,500,1701,2371,4233,2408,53,443"
 	confFile := flag.String("c", defaultWGConfigPath(), "Path to wgcf .conf (auto-detected if omitted)")
@@ -537,14 +505,28 @@ func main() {
 	noSpeed := flag.Bool("no-speed", false, "Skip speed test in Stage 2")
 	dlMB := flag.Int("dl-mb", 25, "Download test size in MB (1 MB = 1,000,000 bytes)")
 	dlTimeout := flag.Int("dl-timeout", 12, "Download timeout in seconds")
-	sortBy := flag.String("sort-by", "speed", "Rank Stage 2 results by 'speed' or 'latency'")
+	upload := flag.Bool("upload", false, "Run opt-in upload throughput test in Stage 2")
+	ulMB := flag.Int("ul-mb", 10, "Upload test size in MB (1 MB = 1,000,000 bytes)")
+	ulTimeout := flag.Int("ul-timeout", 12, "Upload timeout in seconds")
+	uploadURL := flag.String("upload-url", "https://speed.cloudflare.com/__up", "Upload test endpoint URL")
+	loadedPing := flag.Bool("loaded-ping", false, "Sample additional loaded ping latency/jitter in Stage 2")
+	soakSec := flag.Int("soak-sec", 0, "Post-handshake soak duration in seconds (0 = disabled)")
+	soakIntervalMs := flag.Int("soak-interval-ms", 2000, "Soak liveness/transfer check interval in ms")
+	allowDegraded := flag.Bool("allow-degraded", false, "Allow mid-session soak-stalled/degraded candidates to rank ahead of clean passes if needed")
+	sortBy := flag.String("sort-by", "speed", "Rank Stage 2 results by 'speed', 'latency', 'upload', 'p95', or 'jitter'")
 	mtusRaw := flag.String("mtus", "", "Optional comma-separated MTUs (e.g. 1280,1420)")
 	mtuProbe := flag.Bool("mtu-probe", false, "Probe path MTU before Stage 2 tunnel tests")
 	allowColoRaw := flag.String("allow-colo", "", "Comma-separated allowed colo codes")
 	denyColoRaw := flag.String("deny-colo", "", "Comma-separated denied colo codes")
 	geoFilterRaw := flag.String("geo-filter", "", "Comma-separated allowed country/loc or colo codes (e.g. PK)")
+	noPin := flag.Bool("no-pin", false, "Disable pinned network profile fast-path check")
+	pinTTLHours := flag.Int("pin-ttl", 72, "Network pin TTL in hours")
+	pinASN := flag.Bool("pin-asn", false, "Include best-effort cached ASN lookup in network fingerprint")
+	outputFormat := flag.String("format", "table", "Output format: table, json, or csv")
 	csvPath := flag.String("csv", defaultOutputPath("warp_results.csv"), "Output CSV path")
 	historyPath := flag.String("history-json", defaultOutputPath("warp_history.json"), "Persistent JSON history path across runs")
+	historyJSONLPath := flag.String("history-file", defaultHistoryJSONLPath(), "Append-only JSONL run history path")
+	historyMaxLines := flag.Int("history-max-lines", 1000, "Max JSONL lines retained during rotation (0 = unlimited)")
 	apply := flag.Bool("apply", false, "Apply winner to config and reload NetworkManager profile")
 	nmName := flag.String("nm-name", "Warp", "NetworkManager connection name")
 	if len(os.Args) > 1 && (os.Args[1] == "help" || os.Args[1] == "--help" || os.Args[1] == "-help") {
@@ -568,7 +550,7 @@ func main() {
 		*confFile = defaultWGConfigPath()
 	}
 
-	if *concurrency <= 0 || *attempts <= 0 || *probeTimeoutMs <= 0 || *probeIntervalMs < 0 || *dlMB <= 0 || *dlTimeout <= 0 || *maxTunnelTests < 0 || *topN < 0 || *tunnelRetries < 0 {
+	if *concurrency <= 0 || *attempts <= 0 || *probeTimeoutMs <= 0 || *probeIntervalMs < 0 || *dlMB <= 0 || *dlTimeout <= 0 || *maxTunnelTests < 0 || *topN < 0 || *tunnelRetries < 0 || *historyMaxLines < 0 || *soakSec < 0 || *soakIntervalMs <= 0 || *ulMB < 0 || *ulTimeout < 0 || *pinTTLHours < 0 {
 		fmt.Fprintln(os.Stderr, "Error: numeric flags must be within valid positive/non-negative bounds")
 		os.Exit(1)
 	}
@@ -576,15 +558,20 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	tm := NewTeardownManager()
+	defer tm.Cleanup()
+
 	enableIPv6, err := resolveIPv6Mode(*ipv6Mode)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		tm.Cleanup()
 		os.Exit(1)
 	}
 
 	if os.Geteuid() == 0 {
 		if err := checkRequiredBinaries(true, *apply && *nmName != ""); err != nil {
 			fmt.Fprintf(os.Stderr, "Pre-flight check failed: %v\n", err)
+			tm.Cleanup()
 			os.Exit(1)
 		}
 	}
@@ -598,21 +585,27 @@ func main() {
 	}
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		tm.Cleanup()
 		os.Exit(1)
 	}
 	ports, err := parsePorts(*portsRaw, *portRange)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		tm.Cleanup()
 		os.Exit(1)
 	}
-	if *sortBy != "speed" && *sortBy != "latency" {
-		fmt.Fprintf(os.Stderr, "Invalid --sort-by %q (use 'speed' or 'latency')\n", *sortBy)
+	switch *sortBy {
+	case "speed", "latency", "upload", "p95", "jitter":
+	default:
+		fmt.Fprintf(os.Stderr, "Invalid --sort-by %q (use 'speed', 'latency', 'upload', 'p95', or 'jitter')\n", *sortBy)
+		tm.Cleanup()
 		os.Exit(1)
 	}
 
 	fileIPs, err := loadIPsFromFile(*ipFile, enableIPv6)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error loading -ip-file %s: %v\n", *ipFile, err)
+		tm.Cleanup()
 		os.Exit(1)
 	}
 
@@ -623,32 +616,100 @@ func main() {
 
 	resolved := resolveWarpHostIPs(warpHost, enableIPv6)
 	pinned := append([]string{"162.159.192.1"}, resolved...)
-	fmt.Printf("Current Endpoint : %s\n", currentEP)
-	fmt.Printf("IPv6 Mode        : %s (enabled=%v)\n", *ipv6Mode, enableIPv6)
-	fmt.Printf("Resolved %s: %s\n", warpHost, strings.Join(resolved, ", "))
+	netCtx := DetectNetworkContext(ctx, *pinASN)
+	pinsPath := defaultPinsPath()
+
+	fmt.Fprintf(os.Stderr, "Current Endpoint : %s\n", currentEP)
+	fmt.Fprintf(os.Stderr, "IPv6 Mode        : %s (enabled=%v)\n", *ipv6Mode, enableIPv6)
+	fmt.Fprintf(os.Stderr, "Resolved %s: %s\n", warpHost, strings.Join(resolved, ", "))
+	if netCtx.Fingerprint != "" {
+		fmt.Fprintf(os.Stderr, "Network Profile  : %s (gw=%s)\n", netCtx.Fingerprint, netCtx.GatewayIP)
+	}
 	if len(fileIPs) > 0 {
-		fmt.Printf("Loaded IP file   : %d IP(s) from %s\n", len(fileIPs), *ipFile)
+		fmt.Fprintf(os.Stderr, "Loaded IP file   : %d IP(s) from %s\n", len(fileIPs), *ipFile)
 	}
 
-	var candidates []ProbeResult
-	if *discoverPorts {
-		candidates = buildPortDiscoveryCandidates(*endpointsRaw, ports, pinned, cidrs, fileIPs, *ipCount, enableIPv6)
-		fmt.Printf("Port Discovery   : %d IP:PORT pair(s) queued for Stage 2\n", len(candidates))
-	} else {
-		ips := sampleIPs(cidrs, fileIPs, *ipCount, pinned, enableIPv6)
-		scanPorts := ports
-		ips = ips
-		ports = scanPorts
-		totalPairs := len(ips) * len(ports)
-		fmt.Printf("Scanning         : %d IPs x %d ports = %d pairs\n", len(ips), len(ports), totalPairs)
-				var winners []ProbeResult
-		var anyReplies int
-		var scanErr error
-		if cached, cachedAt, ok := loadStage1Cache(15 * time.Minute); !*rescan && ok {
-			winners = cached
-			fmt.Printf("Stage 1 Cache    : reused %d candidate(s) from %s\n", len(cached), cachedAt.Format("15:04:05"))
+	allowColos := parseCSVSet(*allowColoRaw, true)
+	denyColos := parseCSVSet(*denyColoRaw, true)
+	geoFilter := parseCSVSet(*geoFilterRaw, true)
+	runSpeed := !*noSpeed
+
+	mtuProbeList := parseMTUList(*mtusRaw)
+	if len(mtuProbeList) == 0 {
+		mtuProbeList = []int{1420, 1380, 1280}
+	}
+
+	baseStage2Opts := Stage2Options{
+		RunSpeed:       runSpeed,
+		DLBytes:        int64(*dlMB) * 1_000_000,
+		DLTimeoutSec:   *dlTimeout,
+		Upload:         *upload,
+		ULBytes:        int64(*ulMB) * 1_000_000,
+		ULTimeoutSec:   *ulTimeout,
+		UploadURL:      *uploadURL,
+		LoadedPing:     *loadedPing,
+		SoakSec:        *soakSec,
+		SoakIntervalMs: *soakIntervalMs,
+		AllowColos:     allowColos,
+		DenyColos:      denyColos,
+		GeoFilter:      geoFilter,
+		Retries:        *tunnelRetries,
+	}
+
+	var results []TunnelResult
+	usedPinFastPath := false
+
+	if os.Geteuid() == 0 && !*noPin && *pinTTLHours > 0 {
+		if pin, ok := GetValidPin(pinsPath, netCtx.Fingerprint, time.Duration(*pinTTLHours)*time.Hour); ok {
+			if host, portStr, err := net.SplitHostPort(pin.Endpoint); err == nil {
+				if p, pErr := strconv.Atoi(portStr); pErr == nil {
+					tm.SweepOrphans(ctx, *nmName, "warp")
+					cleanupStaleBenchInterface(ctx)
+					activeWG, _ := runCmdCtx(ctx, 3*time.Second, "ip", "-o", "link", "show", "type", "wireguard")
+					if strings.TrimSpace(activeWG) == "" || *allowActiveWG {
+						baseBytes, rErr := os.ReadFile(*confFile)
+						if rErr == nil {
+							var mtuPtr *int
+							if mVal, mErr := strconv.Atoi(pin.MTU); mErr == nil {
+								mtuPtr = &mVal
+							}
+							pinOpts := baseStage2Opts
+							pinOpts.MTU = mtuPtr
+							pinOpts.Retries = 0
+							fmt.Fprintf(os.Stderr, "[Pin Sanity] Checking pinned endpoint %s (%s)...\n", pin.Endpoint, pin.MTU)
+							if res := benchmarkOnce(ctx, tm, string(baseBytes), ProbeResult{IP: host, Port: p}, pinOpts); res != nil && res.StreamOK && res.SoakOK {
+								results = append(results, *res)
+								usedPinFastPath = true
+								fmt.Fprintf(os.Stderr, "[Pin Sanity] OK | colo=%s (%s) | ping=%.2f ms | speed=%.2f Mbps\n", res.Colo, res.Loc, res.TunnelPingMs, res.DlMbps)
+							} else {
+								fmt.Fprintln(os.Stderr, "[Pin Sanity] Failed or expired; falling back to full scan.")
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	if !usedPinFastPath {
+		var candidates []ProbeResult
+		if *discoverPorts {
+			candidates = buildPortDiscoveryCandidates(*endpointsRaw, ports, pinned, cidrs, fileIPs, *ipCount, enableIPv6)
+			fmt.Fprintf(os.Stderr, "Port Discovery   : %d IP:PORT pair(s) queued for Stage 2\n", len(candidates))
 		} else {
-		winners, anyReplies, scanErr = runStage1Scan(
+			ips := sampleIPs(cidrs, fileIPs, *ipCount, pinned, enableIPv6)
+			totalPairs := len(ips) * len(ports)
+			fmt.Fprintf(os.Stderr, "Scanning         : %d IPs x %d ports = %d pairs\n", len(ips), len(ports), totalPairs)
+			cacheKey := computeStage1CacheKey(enableIPv6, ports, *maxLoss, *minRTTMs, *maxRTTMs, *maxJitterMs, *ipFile)
+
+			var winners []ProbeResult
+			var anyReplies int
+			var scanErr error
+			if cached, cachedAt, ok := loadStage1Cache(cacheKey, 15*time.Minute); !*rescan && ok {
+				winners = cached
+				fmt.Fprintf(os.Stderr, "Stage 1 Cache    : reused %d candidate(s) from %s\n", len(cached), cachedAt.Format("15:04:05"))
+			} else {
+				winners, anyReplies, scanErr = runStage1Scan(
 					ctx,
 					ips,
 					ports,
@@ -664,143 +725,132 @@ func main() {
 					*maxRTTMs,
 					*maxJitterMs,
 					enableIPv6,
-					func(done, total, _ int) {
-						if done%100 == 0 || done == total {
-							fmt.Printf("\r[Stage 1] Probed %d/%d IP:PORT pairs...", done, total)
-						}
-					},
+					nil,
 				)
-			if scanErr == nil && len(winners) > 0 {
-				_ = saveStage1Cache(winners)
+				if scanErr == nil && len(winners) > 0 {
+					_ = saveStage1Cache(cacheKey, winners)
+				}
 			}
-		}
-		fmt.Println()
-		if scanErr != nil && ctx.Err() == nil {
-			fmt.Fprintf(os.Stderr, "Stage 1 error: %v\n", scanErr)
-			os.Exit(1)
-		}
-		if len(winners) == 0 {
-			if anyReplies == 0 {
-				fmt.Println("\n[!] Zero Type 2 handshake replies received. Raw user-space WireGuard handshakes may be filtered or rate-limited on this path.")
-				fmt.Println("    Try: ./warp-tuner -endpoints 162.159.192.1 -discover-ports  (or lower -concurrency and raise -probe-interval-ms).")
-			} else {
-				fmt.Println("\nNo responsive IP:PORT pairs met your loss/RTT/jitter filters in Stage 1.")
+			if scanErr != nil && ctx.Err() == nil {
+				fmt.Fprintf(os.Stderr, "Stage 1 error: %v\n", scanErr)
+				tm.Cleanup()
+				os.Exit(1)
 			}
-			os.Exit(1)
+			if len(winners) == 0 {
+				if anyReplies == 0 {
+					fmt.Fprintln(os.Stderr, "\n[!] Zero Type 2 handshake replies received. Raw user-space WireGuard handshakes may be filtered or rate-limited on this path.")
+					fmt.Fprintln(os.Stderr, "    Try: ./warp-tuner -endpoints 162.159.192.1 -discover-ports  (or lower -concurrency and raise -probe-interval-ms).")
+				} else {
+					fmt.Fprintln(os.Stderr, "\nNo responsive IP:PORT pairs met your loss/RTT/jitter filters in Stage 1.")
+				}
+				tm.Cleanup()
+				os.Exit(1)
+			}
+			diverse := selectDiverseCandidates(winners, *topN, *maxPortsPerIP)
+			for i, r := range diverse {
+				fmt.Fprintf(os.Stderr, "  %d. %-22s | loss=%5.1f%% | rtt=%6.2f ms | jitter=%5.2f ms\n", i+1, r.Endpoint(), r.LossPct, r.AvgRTTMs, r.JitterMs)
+			}
+			candidates = diverse
 		}
-		diverse := selectDiverseCandidates(winners, *topN, *maxPortsPerIP)
-		for i, r := range diverse {
-			fmt.Printf("  %d. %-22s | loss=%5.1f%% | rtt=%6.2f ms | jitter=%5.2f ms\n", i+1, r.Endpoint(), r.LossPct, r.AvgRTTMs, r.JitterMs)
-		}
-		candidates = diverse
-	}
 
-	if ctx.Err() != nil {
-		fmt.Println("\n[!] Interrupted before Stage 2.")
-		return
-	}
-
-	if os.Geteuid() != 0 {
-		fmt.Println("\n[!] Run with sudo for Stage 2 tunnel benchmarking & --apply.")
-		return
-	}
-
-	cleanupStaleBenchInterface(ctx)
-
-	activeWG, _ := runCmdCtx(ctx, 3*time.Second, "ip", "-o", "link", "show", "type", "wireguard")
-	if strings.TrimSpace(activeWG) != "" && !*allowActiveWG {
-		fmt.Fprintln(os.Stderr, "\n[!] Error: A WireGuard interface is already active; bring it down first or pass -allow-active-wg to override.")
-		os.Exit(1)
-	}
-
-	baseBytes, err := os.ReadFile(*confFile)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error reading config: %v\n", err)
-		os.Exit(1)
-	}
-
-	mtuProbeList := parseMTUList(*mtusRaw)
-	if len(mtuProbeList) == 0 {
-		mtuProbeList = []int{1420, 1380, 1280}
-	}
-
-	allowColos := parseCSVSet(*allowColoRaw, true)
-	denyColos := parseCSVSet(*denyColoRaw, true)
-	geoFilter := parseCSVSet(*geoFilterRaw, true)
-	runSpeed := !*noSpeed
-
-	toTest := selectDiverseCandidates(candidates, *maxTunnelTests, *maxPortsPerIP)
-
-	var results []TunnelResult
-	fmt.Printf("\n[Stage 2] Benchmarking %d candidate(s)...\n", len(toTest))
-	for _, cand := range toTest {
 		if ctx.Err() != nil {
-			break
+			fmt.Fprintln(os.Stderr, "\n[!] Interrupted before Stage 2.")
+			return
 		}
 
-		var mtuPtrs []*int
-		if *mtuProbe && (runSpeed || strings.TrimSpace(*mtusRaw) != "") {
-			probedMTU := probePathMTU(ctx, cand.IP, mtuProbeList)
-			val := probedMTU
-			mtuPtrs = []*int{&val}
-		} else if strings.TrimSpace(*mtusRaw) != "" {
-			for _, m := range mtuProbeList {
-				val := m
-				mtuPtrs = append(mtuPtrs, &val)
-			}
-		} else {
-			mtuPtrs = []*int{nil}
+		if os.Geteuid() != 0 {
+			fmt.Fprintln(os.Stderr, "\n[!] Run with sudo for Stage 2 tunnel benchmarking & --apply.")
+			return
 		}
 
-		for _, mPtr := range mtuPtrs {
+		tm.SweepOrphans(ctx, *nmName, "warp")
+		cleanupStaleBenchInterface(ctx)
+
+		activeWG, _ := runCmdCtx(ctx, 3*time.Second, "ip", "-o", "link", "show", "type", "wireguard")
+		if strings.TrimSpace(activeWG) != "" && !*allowActiveWG {
+			fmt.Fprintln(os.Stderr, "\n[!] Error: A WireGuard interface is already active; bring it down first or pass -allow-active-wg to override.")
+			tm.Cleanup()
+			os.Exit(1)
+		}
+
+		baseBytes, err := os.ReadFile(*confFile)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "Error reading config: %v\n", err)
+			tm.Cleanup()
+			os.Exit(1)
+		}
+
+		toTest := selectDiverseCandidates(candidates, *maxTunnelTests, *maxPortsPerIP)
+
+		fmt.Fprintf(os.Stderr, "\n[Stage 2] Benchmarking %d candidate(s)...\n", len(toTest))
+		for _, cand := range toTest {
 			if ctx.Err() != nil {
 				break
 			}
-			label := "mtu=auto"
-			if mPtr != nil {
-				label = fmt.Sprintf("mtu=%d", *mPtr)
-			}
-			fmt.Printf("  -> %-22s (%s) ... ", cand.Endpoint(), label)
-			res := benchmarkSingleRun(
-				ctx,
-				string(baseBytes),
-				cand,
-				runSpeed,
-				int64(*dlMB)*1_000_000,
-				*dlTimeout,
-				mPtr,
-				allowColos,
-				denyColos,
-				geoFilter,
-				*tunnelRetries,
-			)
-			if res != nil {
-				tag := "OK"
-				if !res.StreamOK {
-					tag = "STALL/DROP"
+
+			var mtuPtrs []*int
+			if *mtuProbe && (runSpeed || strings.TrimSpace(*mtusRaw) != "") {
+				probedMTU := probePathMTU(ctx, cand.IP, mtuProbeList)
+				val := probedMTU
+				mtuPtrs = []*int{&val}
+			} else if strings.TrimSpace(*mtusRaw) != "" {
+				for _, m := range mtuProbeList {
+					val := m
+					mtuPtrs = append(mtuPtrs, &val)
 				}
-				fmt.Printf("%s | colo=%s (%s) | ping=%.2f ms | speed=%.2f Mbps\n", tag, res.Colo, res.Loc, res.TunnelPingMs, res.DlMbps)
-				results = append(results, *res)
 			} else {
-				fmt.Println("SKIP/FAIL")
+				mtuPtrs = []*int{nil}
+			}
+
+			for _, mPtr := range mtuPtrs {
+				if ctx.Err() != nil {
+					break
+				}
+				label := "mtu=auto"
+				if mPtr != nil {
+					label = fmt.Sprintf("mtu=%d", *mPtr)
+				}
+				fmt.Fprintf(os.Stderr, "  -> %-22s (%s) ... ", cand.Endpoint(), label)
+				opts := baseStage2Opts
+				opts.MTU = mPtr
+				res := benchmarkSingleRun(ctx, tm, string(baseBytes), cand, opts)
+				if res != nil {
+					tag := "OK"
+					if res.StallDetected || !res.SoakOK {
+						tag = "SOAK-FAIL"
+					} else if !res.StreamOK {
+						tag = "STALL/DROP"
+					}
+					fmt.Fprintf(os.Stderr, "%s | colo=%s (%s) | ping=%.2f ms | speed=%.2f Mbps\n", tag, res.Colo, res.Loc, res.TunnelPingMs, res.DlMbps)
+					results = append(results, *res)
+				} else {
+					fmt.Fprintln(os.Stderr, "SKIP/FAIL")
+				}
 			}
 		}
 	}
 
 	if len(results) == 0 {
 		if ctx.Err() != nil {
-			fmt.Println("\n[!] Interrupted during Stage 2.")
+			fmt.Fprintln(os.Stderr, "\n[!] Interrupted during Stage 2.")
 		} else {
-			fmt.Println("\nNo candidates passed Stage 2.")
+			fmt.Fprintln(os.Stderr, "\nNo candidates passed Stage 2.")
 		}
+		tm.Cleanup()
 		os.Exit(1)
 	}
 
 	sort.Slice(results, func(i, j int) bool {
+		cleanI := results[i].StreamOK && results[i].SoakOK && !results[i].StallDetected
+		cleanJ := results[j].StreamOK && results[j].SoakOK && !results[j].StallDetected
+		if !*allowDegraded && cleanI != cleanJ {
+			return cleanI
+		}
 		if results[i].StreamOK != results[j].StreamOK {
 			return results[i].StreamOK
 		}
-		if *sortBy == "latency" {
+		switch *sortBy {
+		case "latency":
 			if results[i].TunnelLossPct != results[j].TunnelLossPct {
 				return results[i].TunnelLossPct < results[j].TunnelLossPct
 			}
@@ -808,38 +858,90 @@ func main() {
 				return results[i].TunnelPingMs < results[j].TunnelPingMs
 			}
 			return results[i].DlMbps > results[j].DlMbps
-		}
-		if results[i].DlMbps != results[j].DlMbps {
-			return results[i].DlMbps > results[j].DlMbps
-		}
-		if results[i].TunnelLossPct != results[j].TunnelLossPct {
+		case "upload":
+			if results[i].UploadMbps != results[j].UploadMbps {
+				return results[i].UploadMbps > results[j].UploadMbps
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
+		case "p95":
+			if results[i].PingP95Ms != results[j].PingP95Ms {
+				return results[i].PingP95Ms < results[j].PingP95Ms
+			}
 			return results[i].TunnelLossPct < results[j].TunnelLossPct
+		case "jitter":
+			if results[i].LoadedJitter != results[j].LoadedJitter {
+				return results[i].LoadedJitter < results[j].LoadedJitter
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
+		default:
+			if results[i].DlMbps != results[j].DlMbps {
+				return results[i].DlMbps > results[j].DlMbps
+			}
+			if results[i].TunnelLossPct != results[j].TunnelLossPct {
+				return results[i].TunnelLossPct < results[j].TunnelLossPct
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
 		}
-		return results[i].TunnelPingMs < results[j].TunnelPingMs
 	})
 
 	if err := writeCSV(*csvPath, results); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed writing CSV %s: %v\n", *csvPath, err)
 	} else {
-		fmt.Printf("[+] Saved ranked results to %s\n", *csvPath)
+		fmt.Fprintf(os.Stderr, "[+] Saved ranked results to %s\n", *csvPath)
 	}
 
 	if err := appendRunHistory(*historyPath, *sortBy, results); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed updating history %s: %v\n", *historyPath, err)
 	} else {
-		fmt.Printf("[+] Appended run record to %s\n", *historyPath)
+		fmt.Fprintf(os.Stderr, "[+] Appended run record to %s\n", *historyPath)
 	}
 
-	fmt.Println("\n==================== RANKED TUNNEL RESULTS ====================")
-	for i, r := range results {
-		fmt.Printf("%d. %-22s | %6.2f Mbps | ping %5.1f ms | loss %4.1f%% | colo %s/%s | %s\n",
-			i+1, r.Endpoint, r.DlMbps, r.TunnelPingMs, r.TunnelLossPct, r.Colo, r.Loc, r.MTU)
+	if err := RenderResults(os.Stdout, *outputFormat, *sortBy, results); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] Failed rendering output: %v\n", err)
 	}
-	fmt.Println("=================================================================")
 
 	best := results[0]
-	fmt.Printf("Best Pick: %s (%.2f Mbps, %.1f ms, colo %s)\n", best.Endpoint, best.DlMbps, best.TunnelPingMs, best.Colo)
+	if netCtx.Fingerprint != "" && best.StreamOK && best.SoakOK && !best.StallDetected {
+		if err := UpsertPin(pinsPath, NetworkPin{
+			Fingerprint: netCtx.Fingerprint,
+			Endpoint:    best.Endpoint,
+			MTU:         best.MTU,
+			Colo:        best.Colo,
+		}); err != nil {
+			fmt.Fprintf(os.Stderr, "[!] Failed updating network pin %s: %v\n", pinsPath, err)
+		}
+	}
+
+	appliedOK := false
 	if *apply && ctx.Err() == nil {
-		applyWinner(*confFile, best, strings.TrimSpace(*mtusRaw) != "" || *mtuProbe, *nmName)
+		appliedOK = applyWinner(*confFile, best, strings.TrimSpace(*mtusRaw) != "" || *mtuProbe, *nmName)
+	}
+
+	entry := HistoryEntry{
+		Timestamp:     time.Now().UTC().Format(time.RFC3339),
+		NetworkKey:    deriveNetworkKey(enableIPv6, *geoFilterRaw, *allowColoRaw, netCtx.Fingerprint),
+		Endpoint:      best.Endpoint,
+		MTU:           best.MTU,
+		Colo:          best.Colo,
+		Loc:           best.Loc,
+		HandshakeRTT:  best.HandshakeRTT,
+		ProbeLossPct:  best.ProbeLossPct,
+		TunnelPingMs:  best.TunnelPingMs,
+		PingP50Ms:     best.PingP50Ms,
+		PingP95Ms:     best.PingP95Ms,
+		LoadedJitter:  best.LoadedJitter,
+		TunnelLossPct: best.TunnelLossPct,
+		DlMbps:        best.DlMbps,
+		UploadMbps:    best.UploadMbps,
+		StreamOK:      best.StreamOK,
+		SoakOK:        best.SoakOK,
+		SoakDrops:     best.SoakDrops,
+		StallDetected: best.StallDetected,
+		FailureReason: best.FailureReason,
+		Applied:       appliedOK,
+		SortBy:        *sortBy,
+	}
+	if err := appendHistoryJSONL(*historyJSONLPath, *historyMaxLines, entry); err != nil {
+		fmt.Fprintf(os.Stderr, "[!] Failed appending JSONL history %s: %v\n", *historyJSONLPath, err)
 	}
 }
