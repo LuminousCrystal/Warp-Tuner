@@ -66,33 +66,35 @@ Controls fast, concurrent UDP handshake probing and filtering before bringing up
 
 ## 3. Stage 2 Tunnel, MTU, Soak, Pins & Geo (`stage2`)
 
-Brings up `wg-quick` tunnel benchmarks against Stage 1 candidates to verify handshakes, Cloudflare edge colos, path MTU, optional soak stability, and download/upload throughput. **Stage 2 tunnel benchmarking and download speed tests are on by default** unless skipped with `-no-speed`.
+Brings up `wg-quick` tunnel benchmarks against Stage 1 candidates to verify handshakes, Cloudflare edge colos, path MTU, optional paired rounds/finalist re-averaging, A/B soak delta, soak stability, and download/upload throughput. **Stage 2 tunnel benchmarking and download speed tests are on by default** unless skipped with `-no-speed`.
 
-|Flag|Default|Description|When to Use|
-|---|---|---|---|
-|`-max-tunnel-tests`|`12` _(active by default)_|Max candidate `IP:PORT` pairs tested in Stage 2.|Lower (`3`–`5`) for faster runs; keep higher when hunting for rare unthrottled routes.|
-|`-tunnel-retries`|`2` _(active by default)_|Retries for failed Stage 2 tunnel/curl checks.|Helpful on flaky connections where initial UDP handshakes occasionally drop.|
-|`-allow-active-wg`|**Off** (`false`)|Allow Stage 2 benchmarking even when another WireGuard interface is active.|Use carefully if you already have a live WireGuard interface up and understand routing interactions.|
-|`-no-speed`|**Off** (`false`) _(speed test is **On**)_|Skip download speed test in Stage 2.|Great for quick runs, metered connections, or cron checks where bandwidth shouldn't be burned.|
-|`-dl-mb`|`25` MB _(active when speed test is on)_|Download test size in MB (`1 MB = 1,000,000 bytes`).|Increase on fast lines for steadier speed readings; decrease on slow/metered connections.|
-|`-dl-timeout`|`12` s _(active when speed test is on)_|Download timeout in seconds.|Prevents stalled or heavily throttled endpoints from hanging the run.|
-|`-upload`|**Off** (`false`)|Run opt-in upload throughput test in Stage 2.|Enable when verifying symmetric/uplink performance before applying a profile.|
-|`-ul-mb`|`10` MB _(active when `-upload` is on)_|Upload test size in MB (`1 MB = 1,000,000 bytes`).|Adjust down on metered links or up for steadier upload averages.|
-|`-ul-timeout`|`12` s _(active when `-upload` is on)_|Upload timeout in seconds.|Caps upload probe duration on throttled or asymmetric connections.|
-|`-upload-url`|`"https://speed.cloudflare.com/__up"`|Upload test endpoint URL.|Override only if testing against a custom or mirror upload sink.|
-|`-loaded-ping`|**Off** (`false`)|Sample additional ping latency for P50/P95 and adjacent jitter in Stage 2.|Use for latency-sensitive workloads (gaming, VoIP, SSH) to catch bufferbloat.|
-|`-soak-sec`|`0` s _(disabled)_|Post-handshake soak duration in seconds.|Set (e.g., `10`–`30`) to catch mid-session stalls or drops (`none`, `handshake`, `auth_or_trace`, `mid_soak_stall`, `throughput_drop`).|
-|`-soak-interval-ms`|`2000` ms|Soak liveness and transfer poll interval in milliseconds.|Lower for tighter stall detection during short soaks; raise to reduce polling overhead.|
-|`-allow-degraded`|**Off** (`false`)|Allow soak-stalled or degraded candidates to rank ahead of clean passes.|Only use for debugging when no endpoint passes soak cleanly.|
-|`-sort-by`|`"speed"` _(active by default)_|Rank Stage 2 results by `speed`, `latency`, `upload`, `p95`, or `jitter`.|Switch to `latency`, `p95`, or `jitter` for responsiveness; `upload` for uplink-heavy tasks.|
-|`-mtus`|Empty (**Off**)|Optional comma-separated MTUs (e.g., `1280,1420`).|Use when large packets stall or TLS handshakes hang due to path MTU blackholes.|
-|`-mtu-probe`|**Off** (`false`)|Probe path MTU before Stage 2 tunnel tests.|Automatically discovers a working path MTU without manual trial and error.|
-|`-allow-colo`|Empty (**Off** — all colos allowed)|Comma-separated allowed colo codes.|Lock traffic to specific edge locations with clean peering to your ISP.|
-|`-deny-colo`|Empty (**Off** — no colos blocked)|Comma-separated denied colo codes.|Exclude overloaded or poorly routed colos that pass ping checks but crawl under load.|
-|`-geo-filter`|Empty (**Off**)|Comma-separated allowed country/loc or colo codes (e.g., `PK`).|Keep routing within preferred countries/regions when anycast sends traffic elsewhere (best-effort).|
-|`-no-pin`|**Off** (`false`)|Skip pinned network profile sanity fast-path check.|Use when forcing a full re-evaluation on a previously pinned network.|
-|`-pin-ttl`|`72` h|Network pin TTL in hours.|Lower on volatile networks or raise for stable home/ISP fingerprints.|
-|`-pin-asn`|**Off** (`false`)|Include best-effort cached trace IP/ASN lookup in network fingerprint.|Experimental/unverified against dedicated ASN APIs; enable only if your network fingerprint needs ASN hints.|
+| Flag | Default | Description | When to Use |
+| --- | --- | --- | --- |
+| `-max-tunnel-tests` | `12` *(active by default)* | Max candidate `IP:PORT` pairs tested in Stage 2. | Lower (`3`–`5`) for faster runs; keep higher when hunting for rare unthrottled routes. |
+| `-tunnel-retries` | `2` *(active by default)* | Retries for failed Stage 2 tunnel/curl checks. | Helpful on flaky connections where initial UDP handshakes occasionally drop. |
+| `-pair-rounds` | `1` *(active by default)* | Paired Stage 2 benchmark rounds against the current/reference endpoint from `-c`. | Increase (e.g., `2`–`3`) to reduce Wi-Fi drift and time-of-day ISP shaping bias. |
+| `-finalist-retests` | `0` *(disabled)* | Additional re-test rounds averaged for the top finalists before final ranking. | Set to `1` or `2` when close candidates need extra confirmation before final ranking. |
+| `-allow-active-wg` | **Off** (`false`) | Allow Stage 2 benchmarking even when another WireGuard interface is active. | Use carefully if you already have a live WireGuard interface up and understand routing interactions. |
+| `-no-speed` | **Off** (`false`) *(speed test is **On**)* | Skip download speed test in Stage 2. | Great for quick runs, metered connections, or cron checks where bandwidth shouldn't be burned. |
+| `-dl-mb` | `25` MB *(active when speed test is on)* | Download test size in MB (`1 MB = 1,000,000 bytes`). | Increase on fast lines for steadier speed readings; decrease on slow/metered connections. |
+| `-dl-timeout` | `12` s *(active when speed test is on)* | Download timeout in seconds. | Prevents stalled or heavily throttled endpoints from hanging the run. |
+| `-upload` | **Off** (`false`) | Run opt-in upload throughput test in Stage 2. | Enable when verifying symmetric/uplink performance before applying a profile. |
+| `-ul-mb` | `10` MB *(active when `-upload` is on)* | Upload test size in MB (`1 MB = 1,000,000 bytes`). | Adjust down on metered links or up for steadier upload averages. |
+| `-ul-timeout` | `12` s *(active when `-upload` is on)* | Upload timeout in seconds. | Caps upload probe duration on throttled or asymmetric connections. |
+| `-upload-url` | `"[https://speed.cloudflare.com/__up](https://speed.cloudflare.com/__up)"` | Upload test endpoint URL. | Override only if testing against a custom or mirror upload sink. |
+| `-loaded-ping` | **Off** (`false`) | Sample additional ping latency for P50/P95 and adjacent jitter in Stage 2. | Use for latency-sensitive workloads (gaming, VoIP, SSH) to catch bufferbloat. |
+| `-soak-sec` | `0` s *(disabled)* | Post-handshake soak duration in seconds. When `> 0`, also re-checks the reference endpoint and populates `ab_delta`. | Set (e.g., `10`–`30`) to catch mid-session stalls or drops (`none`, `handshake`, `auth_or_trace`, `mid_soak_stall`, `throughput_drop`) and separate congestion from per-IP throttling. |
+| `-soak-interval-ms` | `2000` ms | Soak liveness and transfer poll interval in milliseconds. | Lower for tighter stall detection during short soaks; raise to reduce polling overhead. |
+| `-allow-degraded` | **Off** (`false`) | Allow soak-stalled or degraded candidates to rank ahead of clean passes. | Only use for debugging when no endpoint passes soak cleanly. |
+| `-sort-by` | `"speed"` *(active by default)* | Rank Stage 2 results by `speed`, `latency`, `upload`, `p95`, or `jitter`. | Switch to `latency`, `p95`, or `jitter` for responsiveness; `upload` for uplink-heavy tasks. |
+| `-mtus` | Empty (**Off**) | Optional comma-separated MTUs (e.g., `1280,1420`). | Use when large packets stall or TLS handshakes hang due to path MTU blackholes. |
+| `-mtu-probe` | **Off** (`false`) | Probe path MTU before Stage 2 tunnel tests. | Automatically discovers a working path MTU without manual trial and error. |
+| `-allow-colo` | Empty (**Off** — all colos allowed) | Comma-separated allowed colo codes. | Lock traffic to specific edge locations with clean peering to your ISP. |
+| `-deny-colo` | Empty (**Off** — no colos blocked) | Comma-separated denied colo codes. | Exclude overloaded or poorly routed colos that pass ping checks but crawl under load. |
+| `-geo-filter` | Empty (**Off**) | Comma-separated allowed country/loc or colo codes (e.g., `PK`). | Keep routing within preferred countries/regions when anycast sends traffic elsewhere (best-effort). |
+| `-no-pin` | **Off** (`false`) | Skip pinned network profile sanity fast-path check. | Use when forcing a full re-evaluation on a previously pinned network. |
+| `-pin-ttl` | `72` h | Network pin TTL in hours. | Lower on volatile networks or raise for stable home/ISP fingerprints. |
+| `-pin-asn` | **Off** (`false`) | Include best-effort cached trace IP/ASN lookup in network fingerprint. | Experimental/unverified against dedicated ASN APIs; enable only if your network fingerprint needs ASN hints. |
 
 ## 4. Output, History & Apply (`apply`)
 
