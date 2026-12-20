@@ -342,6 +342,95 @@ func parseMTUList(raw string) []int {
 	return out
 }
 
+func parseEndpointCandidate(ep string) (ProbeResult, bool) {
+	host, portStr, err := net.SplitHostPort(strings.TrimSpace(ep))
+	if err != nil {
+		return ProbeResult{}, false
+	}
+	p, err := strconv.Atoi(portStr)
+	if err != nil || p < 1 || p > 65535 {
+		return ProbeResult{}, false
+	}
+	return ProbeResult{IP: host, Port: p}, true
+}
+
+func rankTunnelResults(results []TunnelResult, sortBy string, allowDegraded bool) {
+	sort.Slice(results, func(i, j int) bool {
+		cleanI := results[i].StreamOK && results[i].SoakOK && !results[i].StallDetected
+		cleanJ := results[j].StreamOK && results[j].SoakOK && !results[j].StallDetected
+		if !allowDegraded && cleanI != cleanJ {
+			return cleanI
+		}
+		if results[i].StreamOK != results[j].StreamOK {
+			return results[i].StreamOK
+		}
+		switch sortBy {
+		case "latency":
+			if results[i].TunnelLossPct != results[j].TunnelLossPct {
+				return results[i].TunnelLossPct < results[j].TunnelLossPct
+			}
+			if results[i].TunnelPingMs != results[j].TunnelPingMs {
+				return results[i].TunnelPingMs < results[j].TunnelPingMs
+			}
+			return results[i].DlMbps > results[j].DlMbps
+		case "upload":
+			if results[i].UploadMbps != results[j].UploadMbps {
+				return results[i].UploadMbps > results[j].UploadMbps
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
+		case "p95":
+			if results[i].PingP95Ms != results[j].PingP95Ms {
+				return results[i].PingP95Ms < results[j].PingP95Ms
+			}
+			return results[i].TunnelLossPct < results[j].TunnelLossPct
+		case "jitter":
+			if results[i].LoadedJitter != results[j].LoadedJitter {
+				return results[i].LoadedJitter < results[j].LoadedJitter
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
+		default:
+			if results[i].DlMbps != results[j].DlMbps {
+				return results[i].DlMbps > results[j].DlMbps
+			}
+			if results[i].TunnelLossPct != results[j].TunnelLossPct {
+				return results[i].TunnelLossPct < results[j].TunnelLossPct
+			}
+			return results[i].TunnelPingMs < results[j].TunnelPingMs
+		}
+	})
+}
+
+func buildReserveList(results []TunnelResult, primaryEndpoint string, maxReserves int) []ReserveEndpoint {
+	if maxReserves <= 0 || len(results) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	var reserves []ReserveEndpoint
+	for _, r := range results {
+		if r.Endpoint == "" || r.Endpoint == primaryEndpoint {
+			continue
+		}
+		if !r.StreamOK || !r.SoakOK || r.StallDetected {
+			continue
+		}
+		port := 0
+		if _, pStr, err := net.SplitHostPort(r.Endpoint); err == nil {
+			port, _ = strconv.Atoi(pStr)
+		}
+		reserves = append(reserves, ReserveEndpoint{
+			Endpoint:  r.Endpoint,
+			Port:      port,
+			MTU:       r.MTU,
+			Colo:      r.Colo,
+			UpdatedAt: now,
+		})
+		if len(reserves) >= maxReserves {
+			break
+		}
+	}
+	return reserves
+}
+
 func findConfInDir(dir string) string {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -491,6 +580,8 @@ func main() {
 	maxTunnelTests := flag.Int("max-tunnel-tests", 12, "Max candidate IP:PORT pairs tested in Stage 2")
 	maxPortsPerIP := flag.Int("max-ports-per-ip", 2, "Max ports per distinct IP selected before extra ports on same IP (0 = unlimited)")
 	tunnelRetries := flag.Int("tunnel-retries", 2, "Retries for failed Stage 2 tunnel/curl checks")
+	pairRounds := flag.Int("pair-rounds", 1, "Paired benchmark rounds against current/reference endpoint in Stage 2")
+	finalistRetests := flag.Int("finalist-retests", 0, "Additional re-test rounds averaged for top finalists before final ranking")
 	allowActiveWG := flag.Bool("allow-active-wg", false, "Allow Stage 2 benchmarking even when another WireGuard interface is active")
 	concurrency := flag.Int("concurrency", 150, "Concurrent UDP probes in Stage 1")
 	attempts := flag.Int("attempts", 5, "Handshake probes per IP:PORT in Stage 1")
@@ -550,7 +641,7 @@ func main() {
 		*confFile = defaultWGConfigPath()
 	}
 
-	if *concurrency <= 0 || *attempts <= 0 || *probeTimeoutMs <= 0 || *probeIntervalMs < 0 || *dlMB <= 0 || *dlTimeout <= 0 || *maxTunnelTests < 0 || *topN < 0 || *tunnelRetries < 0 || *historyMaxLines < 0 || *soakSec < 0 || *soakIntervalMs <= 0 || *ulMB < 0 || *ulTimeout < 0 || *pinTTLHours < 0 {
+	if *concurrency <= 0 || *attempts <= 0 || *probeTimeoutMs <= 0 || *probeIntervalMs < 0 || *dlMB <= 0 || *dlTimeout <= 0 || *maxTunnelTests < 0 || *topN < 0 || *tunnelRetries < 0 || *pairRounds <= 0 || *finalistRetests < 0 || *historyMaxLines < 0 || *soakSec < 0 || *soakIntervalMs <= 0 || *ulMB < 0 || *ulTimeout < 0 || *pinTTLHours < 0 {
 		fmt.Fprintln(os.Stderr, "Error: numeric flags must be within valid positive/non-negative bounds")
 		os.Exit(1)
 	}
@@ -781,13 +872,15 @@ func main() {
 		}
 
 		toTest := selectDiverseCandidates(candidates, *maxTunnelTests, *maxPortsPerIP)
+		refCand, hasRef := parseEndpointCandidate(currentEP)
+		var refSamples []TunnelResult
 
-		fmt.Fprintf(os.Stderr, "\n[Stage 2] Benchmarking %d candidate(s)...\n", len(toTest))
+		type candJob struct {
+			cand ProbeResult
+			mPtr *int
+		}
+		var jobs []candJob
 		for _, cand := range toTest {
-			if ctx.Err() != nil {
-				break
-			}
-
 			var mtuPtrs []*int
 			if *mtuProbe && (runSpeed || strings.TrimSpace(*mtusRaw) != "") {
 				probedMTU := probePathMTU(ctx, cand.IP, mtuProbeList)
@@ -801,19 +894,39 @@ func main() {
 			} else {
 				mtuPtrs = []*int{nil}
 			}
-
 			for _, mPtr := range mtuPtrs {
+				jobs = append(jobs, candJob{cand: cand, mPtr: mPtr})
+			}
+		}
+
+		samplesByKey := map[string][]TunnelResult{}
+		jobMeta := map[string]candJob{}
+		var jobOrder []string
+
+		fmt.Fprintf(os.Stderr, "\n[Stage 2] Benchmarking %d candidate(s) across %d paired round(s)...\n", len(jobs), *pairRounds)
+		for round := 1; round <= *pairRounds; round++ {
+			if ctx.Err() != nil {
+				break
+			}
+			if hasRef && (*pairRounds > 1 || *soakSec > 0) {
+				refOpts := baseStage2Opts
+				refOpts.Retries = 0
+				if refRes := benchmarkOnce(ctx, tm, string(baseBytes), refCand, refOpts); refRes != nil {
+					refSamples = append(refSamples, *refRes)
+				}
+			}
+			for _, jb := range jobs {
 				if ctx.Err() != nil {
 					break
 				}
 				label := "mtu=auto"
-				if mPtr != nil {
-					label = fmt.Sprintf("mtu=%d", *mPtr)
+				if jb.mPtr != nil {
+					label = fmt.Sprintf("mtu=%d", *jb.mPtr)
 				}
-				fmt.Fprintf(os.Stderr, "  -> %-22s (%s) ... ", cand.Endpoint(), label)
+				fmt.Fprintf(os.Stderr, "  [r%d] -> %-22s (%s) ... ", round, jb.cand.Endpoint(), label)
 				opts := baseStage2Opts
-				opts.MTU = mPtr
-				res := benchmarkSingleRun(ctx, tm, string(baseBytes), cand, opts)
+				opts.MTU = jb.mPtr
+				res := benchmarkSingleRun(ctx, tm, string(baseBytes), jb.cand, opts)
 				if res != nil {
 					tag := "OK"
 					if res.StallDetected || !res.SoakOK {
@@ -822,9 +935,63 @@ func main() {
 						tag = "STALL/DROP"
 					}
 					fmt.Fprintf(os.Stderr, "%s | colo=%s (%s) | ping=%.2f ms | speed=%.2f Mbps\n", tag, res.Colo, res.Loc, res.TunnelPingMs, res.DlMbps)
-					results = append(results, *res)
+					key := jb.cand.Endpoint() + "|" + res.MTU
+					if _, exists := jobMeta[key]; !exists {
+						jobMeta[key] = jb
+						jobOrder = append(jobOrder, key)
+					}
+					samplesByKey[key] = append(samplesByKey[key], *res)
 				} else {
 					fmt.Fprintln(os.Stderr, "SKIP/FAIL")
+				}
+			}
+		}
+
+		for _, key := range jobOrder {
+			results = append(results, averageTunnelResults(samplesByKey[key]))
+		}
+
+		if *finalistRetests > 0 && len(results) > 1 && ctx.Err() == nil {
+			rankTunnelResults(results, *sortBy, *allowDegraded)
+			limit := 3
+			if len(results) < limit {
+				limit = len(results)
+			}
+			fmt.Fprintf(os.Stderr, "[Stage 2] Re-testing top %d finalist(s) x%d round(s)...\n", limit, *finalistRetests)
+			for i := 0; i < limit; i++ {
+				key := results[i].Endpoint + "|" + results[i].MTU
+				jb, ok := jobMeta[key]
+				if !ok {
+					continue
+				}
+				for rt := 0; rt < *finalistRetests && ctx.Err() == nil; rt++ {
+					opts := baseStage2Opts
+					opts.MTU = jb.mPtr
+					if res := benchmarkSingleRun(ctx, tm, string(baseBytes), jb.cand, opts); res != nil {
+						samplesByKey[key] = append(samplesByKey[key], *res)
+					}
+				}
+			}
+			results = results[:0]
+			for _, key := range jobOrder {
+				results = append(results, averageTunnelResults(samplesByKey[key]))
+			}
+		}
+
+		if *soakSec > 0 && hasRef && ctx.Err() == nil {
+			refOpts := baseStage2Opts
+			refOpts.Retries = 0
+			if refRes := benchmarkOnce(ctx, tm, string(baseBytes), refCand, refOpts); refRes != nil {
+				refSamples = append(refSamples, *refRes)
+			}
+			if len(refSamples) > 0 {
+				refAvg := averageTunnelResults(refSamples)
+				for i := range results {
+					if results[i].Endpoint == refAvg.Endpoint {
+						continue
+					}
+					delta := computeABDelta(results[i], refAvg)
+					results[i].ABDelta = &delta
 				}
 			}
 		}
@@ -840,49 +1007,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	sort.Slice(results, func(i, j int) bool {
-		cleanI := results[i].StreamOK && results[i].SoakOK && !results[i].StallDetected
-		cleanJ := results[j].StreamOK && results[j].SoakOK && !results[j].StallDetected
-		if !*allowDegraded && cleanI != cleanJ {
-			return cleanI
-		}
-		if results[i].StreamOK != results[j].StreamOK {
-			return results[i].StreamOK
-		}
-		switch *sortBy {
-		case "latency":
-			if results[i].TunnelLossPct != results[j].TunnelLossPct {
-				return results[i].TunnelLossPct < results[j].TunnelLossPct
-			}
-			if results[i].TunnelPingMs != results[j].TunnelPingMs {
-				return results[i].TunnelPingMs < results[j].TunnelPingMs
-			}
-			return results[i].DlMbps > results[j].DlMbps
-		case "upload":
-			if results[i].UploadMbps != results[j].UploadMbps {
-				return results[i].UploadMbps > results[j].UploadMbps
-			}
-			return results[i].TunnelPingMs < results[j].TunnelPingMs
-		case "p95":
-			if results[i].PingP95Ms != results[j].PingP95Ms {
-				return results[i].PingP95Ms < results[j].PingP95Ms
-			}
-			return results[i].TunnelLossPct < results[j].TunnelLossPct
-		case "jitter":
-			if results[i].LoadedJitter != results[j].LoadedJitter {
-				return results[i].LoadedJitter < results[j].LoadedJitter
-			}
-			return results[i].TunnelPingMs < results[j].TunnelPingMs
-		default:
-			if results[i].DlMbps != results[j].DlMbps {
-				return results[i].DlMbps > results[j].DlMbps
-			}
-			if results[i].TunnelLossPct != results[j].TunnelLossPct {
-				return results[i].TunnelLossPct < results[j].TunnelLossPct
-			}
-			return results[i].TunnelPingMs < results[j].TunnelPingMs
-		}
-	})
+	rankTunnelResults(results, *sortBy, *allowDegraded)
 
 	if err := writeCSV(*csvPath, results); err != nil {
 		fmt.Fprintf(os.Stderr, "[!] Failed writing CSV %s: %v\n", *csvPath, err)
@@ -902,12 +1027,13 @@ func main() {
 
 	best := results[0]
 	if netCtx.Fingerprint != "" && best.StreamOK && best.SoakOK && !best.StallDetected {
-		if err := UpsertPin(pinsPath, NetworkPin{
+		reserves := buildReserveList(results, best.Endpoint, 3)
+		if err := UpsertPinWithReserves(pinsPath, NetworkPin{
 			Fingerprint: netCtx.Fingerprint,
 			Endpoint:    best.Endpoint,
 			MTU:         best.MTU,
 			Colo:        best.Colo,
-		}); err != nil {
+		}, reserves); err != nil {
 			fmt.Fprintf(os.Stderr, "[!] Failed updating network pin %s: %v\n", pinsPath, err)
 		}
 	}

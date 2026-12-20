@@ -17,17 +17,46 @@ import (
 	"time"
 )
 
+type ReserveEndpoint struct {
+	Endpoint  string    `json:"endpoint"`
+	Port      int       `json:"port,omitempty"`
+	MTU       string    `json:"mtu,omitempty"`
+	Colo      string    `json:"colo,omitempty"`
+	UpdatedAt time.Time `json:"updated_at,omitempty"`
+}
+
 type NetworkPin struct {
-	Fingerprint string    `json:"fingerprint"`
-	Endpoint    string    `json:"endpoint"`
-	Port        int       `json:"port"`
-	MTU         string    `json:"mtu"`
-	Colo        string    `json:"colo"`
-	UpdatedAt   time.Time `json:"updated_at"`
+	Fingerprint string            `json:"fingerprint"`
+	Endpoint    string            `json:"endpoint"`
+	Port        int               `json:"port"`
+	MTU         string            `json:"mtu"`
+	Colo        string            `json:"colo"`
+	UpdatedAt   time.Time         `json:"updated_at"`
+	Reserves    []ReserveEndpoint `json:"reserves,omitempty"`
 }
 
 type PinStore struct {
 	Pins map[string]NetworkPin `json:"pins"`
+}
+
+func (s *PinStore) UnmarshalJSON(data []byte) error {
+	var wrapper struct {
+		Pins map[string]json.RawMessage `json:"pins"`
+	}
+	if err := json.Unmarshal(data, &wrapper); err != nil {
+		return err
+	}
+	s.Pins = make(map[string]NetworkPin, len(wrapper.Pins))
+	for k, raw := range wrapper.Pins {
+		var pin NetworkPin
+		if err := json.Unmarshal(raw, &pin); err == nil {
+			if pin.Fingerprint == "" {
+				pin.Fingerprint = k
+			}
+			s.Pins[k] = pin
+		}
+	}
+	return nil
 }
 
 type NetworkContext struct {
@@ -202,6 +231,16 @@ func LoadPinStore(path string) PinStore {
 	if err := json.Unmarshal(raw, &parsed); err == nil && parsed.Pins != nil {
 		return parsed
 	}
+	var legacyMap map[string]NetworkPin
+	if err := json.Unmarshal(raw, &legacyMap); err == nil && len(legacyMap) > 0 {
+		for k, pin := range legacyMap {
+			if pin.Fingerprint == "" {
+				pin.Fingerprint = k
+			}
+			store.Pins[k] = pin
+		}
+		return store
+	}
 	return store
 }
 
@@ -237,12 +276,47 @@ func GetValidPin(path, fingerprint string, ttl time.Duration) (NetworkPin, bool)
 	return pin, true
 }
 
+func normalizeReserves(primaryEndpoint string, candidates []ReserveEndpoint, now time.Time, maxCount int) []ReserveEndpoint {
+	if maxCount <= 0 {
+		return nil
+	}
+	seen := map[string]bool{strings.TrimSpace(primaryEndpoint): true}
+	out := make([]ReserveEndpoint, 0, maxCount)
+	for _, r := range candidates {
+		ep := strings.TrimSpace(r.Endpoint)
+		if ep == "" || seen[ep] {
+			continue
+		}
+		seen[ep] = true
+		if r.Port == 0 {
+			if _, portStr, err := net.SplitHostPort(ep); err == nil {
+				if p, pErr := strconv.Atoi(portStr); pErr == nil {
+					r.Port = p
+				}
+			}
+		}
+		if r.UpdatedAt.IsZero() {
+			r.UpdatedAt = now
+		}
+		out = append(out, r)
+		if len(out) >= maxCount {
+			break
+		}
+	}
+	return out
+}
+
 func UpsertPin(path string, pin NetworkPin) error {
+	return UpsertPinWithReserves(path, pin, pin.Reserves)
+}
+
+func UpsertPinWithReserves(path string, pin NetworkPin, reserves []ReserveEndpoint) error {
 	if strings.TrimSpace(pin.Fingerprint) == "" || strings.TrimSpace(pin.Endpoint) == "" {
 		return nil
 	}
 	store := LoadPinStore(path)
-	pin.UpdatedAt = time.Now().UTC()
+	now := time.Now().UTC()
+	pin.UpdatedAt = now
 	if pin.Port == 0 {
 		if _, portStr, err := net.SplitHostPort(pin.Endpoint); err == nil {
 			if p, pErr := strconv.Atoi(portStr); pErr == nil {
@@ -250,6 +324,7 @@ func UpsertPin(path string, pin NetworkPin) error {
 			}
 		}
 	}
+	pin.Reserves = normalizeReserves(pin.Endpoint, reserves, now, 3)
 	store.Pins[pin.Fingerprint] = pin
 	return SavePinStore(path, store)
 }

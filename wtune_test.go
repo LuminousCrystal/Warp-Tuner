@@ -179,6 +179,72 @@ func TestPinsLookupAndTTLExpiry(t *testing.T) {
 	}
 }
 
+func TestPinsReservesAndBackwardCompat(t *testing.T) {
+	pinsPath := filepath.Join(t.TempDir(), "pins.json")
+	legacyJSON := `{
+  "pins": {
+    "legacyfp": {
+      "fingerprint": "legacyfp",
+      "endpoint": "162.159.192.1:2408",
+      "port": 2408,
+      "mtu": "1280",
+      "colo": "KHI",
+      "updated_at": "2026-12-20T00:00:00Z"
+    }
+  }
+}`
+	if err := os.WriteFile(pinsPath, []byte(legacyJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	store := LoadPinStore(pinsPath)
+	if store.Pins["legacyfp"].Endpoint != "162.159.192.1:2408" {
+		t.Fatalf("failed loading legacy pin: %+v", store.Pins["legacyfp"])
+	}
+
+	reserves := []ReserveEndpoint{
+		{Endpoint: "162.159.193.1:2408", MTU: "1280", Colo: "KHI"},
+		{Endpoint: "162.159.193.1:2408", MTU: "1280", Colo: "KHI"}, // duplicate
+		{Endpoint: "162.159.192.1:2408", MTU: "1280", Colo: "KHI"}, // primary dup
+		{Endpoint: "162.159.195.1:4500", MTU: "1380", Colo: "DXB"},
+		{Endpoint: "188.114.96.1:8854", MTU: "1420", Colo: "SIN"},
+		{Endpoint: "162.159.197.1:2408", MTU: "1280", Colo: "SIN"}, // 4th -> capped
+	}
+	if err := UpsertPinWithReserves(pinsPath, NetworkPin{
+		Fingerprint: "fp2",
+		Endpoint:    "162.159.192.1:2408",
+		MTU:         "1280",
+		Colo:        "KHI",
+	}, reserves); err != nil {
+		t.Fatal(err)
+	}
+
+	reloaded := LoadPinStore(pinsPath)
+	p2 := reloaded.Pins["fp2"]
+	if len(p2.Reserves) != 3 {
+		t.Fatalf("expected 3 deduplicated reserves, got %d (%+v)", len(p2.Reserves), p2.Reserves)
+	}
+	if p2.Reserves[0].Endpoint != "162.159.193.1:2408" || p2.Reserves[2].Endpoint != "188.114.96.1:8854" {
+		t.Fatalf("unexpected reserve ordering: %+v", p2.Reserves)
+	}
+}
+
+func TestAverageTunnelResultsAndABDelta(t *testing.T) {
+	avg := averageTunnelResults([]TunnelResult{
+		{Endpoint: "162.159.193.1:2408", MTU: "1280", HandshakeRTT: 20, TunnelPingMs: 30, DlMbps: 100, StreamOK: true, SoakOK: true},
+		{Endpoint: "162.159.193.1:2408", MTU: "1280", HandshakeRTT: 30, TunnelPingMs: 40, DlMbps: 140, StreamOK: true, SoakOK: true},
+	})
+	if avg.SampleCount != 2 || avg.DlMbps != 120 || avg.TunnelPingMs != 35 {
+		t.Fatalf("unexpected averaged result: %+v", avg)
+	}
+
+	ref := TunnelResult{Endpoint: "162.159.192.1:2408", HandshakeRTT: 40, TunnelPingMs: 55, TunnelLossPct: 2.0, DlMbps: 80}
+	delta := computeABDelta(avg, ref)
+	if !delta.Paired || delta.PingDeltaMs != -20 || delta.DlDeltaMbps != 40 || delta.LossDeltaPct != -2.0 {
+		t.Fatalf("unexpected AB delta: %+v", delta)
+	}
+}
+
 type mockDoctorRunner struct {
 	missing map[string]bool
 	euid    int

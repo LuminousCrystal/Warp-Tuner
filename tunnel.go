@@ -15,26 +15,37 @@ import (
 	"time"
 )
 
+type ABDelta struct {
+	RefEndpoint      string  `json:"ref_endpoint,omitempty"`
+	PingDeltaMs      float64 `json:"ping_delta_ms,omitempty"`
+	HandshakeDeltaMs float64 `json:"handshake_delta_ms,omitempty"`
+	DlDeltaMbps      float64 `json:"dl_delta_mbps,omitempty"`
+	LossDeltaPct     float64 `json:"loss_delta_pct,omitempty"`
+	Paired           bool    `json:"paired,omitempty"`
+}
+
 type TunnelResult struct {
-	Endpoint      string  `json:"endpoint"`
-	MTU           string  `json:"mtu"`
-	HandshakeRTT  float64 `json:"handshake_rtt_ms"`
-	ProbeLossPct  float64 `json:"probe_loss_pct"`
-	TunnelPingMs  float64 `json:"tunnel_ping_ms"`
-	TunnelLossPct float64 `json:"tunnel_loss_pct"`
-	PingP50Ms     float64 `json:"ping_p50_ms,omitempty"`
-	PingP95Ms     float64 `json:"ping_p95_ms,omitempty"`
-	LoadedJitter  float64 `json:"loaded_jitter_ms,omitempty"`
-	DlMbps        float64 `json:"dl_mbps"`
-	UploadMbps    float64 `json:"upload_mbps,omitempty"`
-	WarpStatus    string  `json:"warp_status"`
-	Colo          string  `json:"colo"`
-	Loc           string  `json:"loc"`
-	StreamOK      bool    `json:"stream_ok"`
-	SoakOK        bool    `json:"soak_ok"`
-	SoakDrops     int     `json:"soak_drops,omitempty"`
-	StallDetected bool    `json:"stall_detected,omitempty"`
-	FailureReason string  `json:"failure_reason"`
+	Endpoint      string   `json:"endpoint"`
+	MTU           string   `json:"mtu"`
+	HandshakeRTT  float64  `json:"handshake_rtt_ms"`
+	ProbeLossPct  float64  `json:"probe_loss_pct"`
+	TunnelPingMs  float64  `json:"tunnel_ping_ms"`
+	TunnelLossPct float64  `json:"tunnel_loss_pct"`
+	PingP50Ms     float64  `json:"ping_p50_ms,omitempty"`
+	PingP95Ms     float64  `json:"ping_p95_ms,omitempty"`
+	LoadedJitter  float64  `json:"loaded_jitter_ms,omitempty"`
+	DlMbps        float64  `json:"dl_mbps"`
+	UploadMbps    float64  `json:"upload_mbps,omitempty"`
+	WarpStatus    string   `json:"warp_status"`
+	Colo          string   `json:"colo"`
+	Loc           string   `json:"loc"`
+	StreamOK      bool     `json:"stream_ok"`
+	SoakOK        bool     `json:"soak_ok"`
+	SoakDrops     int      `json:"soak_drops,omitempty"`
+	StallDetected bool     `json:"stall_detected,omitempty"`
+	FailureReason string   `json:"failure_reason"`
+	SampleCount   int      `json:"sample_count,omitempty"`
+	ABDelta       *ABDelta `json:"ab_delta,omitempty"`
 }
 
 type Stage2Options struct {
@@ -443,6 +454,7 @@ func benchmarkOnce(
 		SoakDrops:     soakDrops,
 		StallDetected: stallDetected,
 		FailureReason: failureReason,
+		SampleCount:   1,
 	}
 }
 
@@ -476,5 +488,80 @@ func benchmarkSingleRun(
 	return nil
 }
 
-func round1(v float64) float64 { return float64(int(v*10+0.5)) / 10.0 }
-func round2(v float64) float64 { return float64(int(v*100+0.5)) / 100.0 }
+func averageTunnelResults(samples []TunnelResult) TunnelResult {
+	if len(samples) == 0 {
+		return TunnelResult{}
+	}
+	if len(samples) == 1 {
+		out := samples[0]
+		if out.SampleCount == 0 {
+			out.SampleCount = 1
+		}
+		return out
+	}
+
+	n := float64(len(samples))
+	var sumRTT, sumProbeLoss, sumPing, sumLoss, sumP50, sumP95, sumJitter, sumDL, sumUL float64
+	var sumDrops int
+	allStreamOK := true
+	allSoakOK := true
+	anyStall := false
+	failureReason := "none"
+
+	for _, s := range samples {
+		sumRTT += s.HandshakeRTT
+		sumProbeLoss += s.ProbeLossPct
+		sumPing += s.TunnelPingMs
+		sumLoss += s.TunnelLossPct
+		sumP50 += s.PingP50Ms
+		sumP95 += s.PingP95Ms
+		sumJitter += s.LoadedJitter
+		sumDL += s.DlMbps
+		sumUL += s.UploadMbps
+		sumDrops += s.SoakDrops
+		if !s.StreamOK {
+			allStreamOK = false
+		}
+		if !s.SoakOK {
+			allSoakOK = false
+		}
+		if s.StallDetected {
+			anyStall = true
+		}
+		if failureReason == "none" && s.FailureReason != "" && s.FailureReason != "none" {
+			failureReason = s.FailureReason
+		}
+	}
+
+	base := samples[len(samples)-1]
+	base.HandshakeRTT = round2(sumRTT / n)
+	base.ProbeLossPct = round1(sumProbeLoss / n)
+	base.TunnelPingMs = round2(sumPing / n)
+	base.TunnelLossPct = round1(sumLoss / n)
+	base.PingP50Ms = round2(sumP50 / n)
+	base.PingP95Ms = round2(sumP95 / n)
+	base.LoadedJitter = round2(sumJitter / n)
+	base.DlMbps = round2(sumDL / n)
+	base.UploadMbps = round2(sumUL / n)
+	base.SoakDrops = sumDrops
+	base.StreamOK = allStreamOK
+	base.SoakOK = allSoakOK
+	base.StallDetected = anyStall
+	base.FailureReason = failureReason
+	base.SampleCount = len(samples)
+	return base
+}
+
+func computeABDelta(cand, ref TunnelResult) ABDelta {
+	return ABDelta{
+		RefEndpoint:      ref.Endpoint,
+		PingDeltaMs:      round2(cand.TunnelPingMs - ref.TunnelPingMs),
+		HandshakeDeltaMs: round2(cand.HandshakeRTT - ref.HandshakeRTT),
+		DlDeltaMbps:      round2(cand.DlMbps - ref.DlMbps),
+		LossDeltaPct:     round1(cand.TunnelLossPct - ref.TunnelLossPct),
+		Paired:           true,
+	}
+}
+
+func round1(v float64) float64 { return math.Round(v*10) / 10 }
+func round2(v float64) float64 { return math.Round(v*100) / 100 }
