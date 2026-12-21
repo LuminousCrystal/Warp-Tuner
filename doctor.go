@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
 )
 
 type DoctorStatus string
@@ -189,6 +190,31 @@ func RunDoctor(ctx context.Context, runner DoctorRunner, confPath string, ipv6Mo
 			add(label, DoctorWarn, fmt.Sprintf("%s (%s) not writable: %v", label, dir, err))
 		} else {
 			add(label, DoctorPass, fmt.Sprintf("%s writable (%s)", label, filepath.Clean(dir)))
+		}
+	}
+
+	// 3b. Offline WARP account check
+	acctPath := defaultWarpAccountPath()
+	if info, err := runner.Stat(acctPath); err != nil {
+		add("warp_account", DoctorWarn, fmt.Sprintf("WARP account not found at %s (run: wtune register)", acctPath))
+	} else if info.IsDir() {
+		add("warp_account", DoctorFail, fmt.Sprintf("WARP account path %s is a directory", acctPath))
+	} else {
+		mode := info.Mode().Perm()
+		if mode&0o077 != 0 {
+			add("warp_account_perms", DoctorWarn, fmt.Sprintf("WARP account %s has permissions %#o (expected 0600)", acctPath, mode))
+		} else {
+			add("warp_account_perms", DoctorPass, fmt.Sprintf("WARP account %s permissions %#o", acctPath, mode))
+		}
+		if raw, err := runner.ReadFile(acctPath); err != nil {
+			add("warp_account_read", DoctorFail, fmt.Sprintf("failed reading WARP account %s: %v", acctPath, err))
+		} else {
+			var acct Account
+			if err := json.Unmarshal(raw, &acct); err != nil || acct.ID == "" || (acct.Interface.PrivateKey == "" && acct.Keys.PrivateKey == "") {
+				add("warp_account_read", DoctorFail, fmt.Sprintf("WARP account %s is incomplete or malformed", acctPath))
+			} else {
+				add("warp_account_read", DoctorPass, "WARP account JSON ready (keys and ID present)")
+			}
 		}
 	}
 

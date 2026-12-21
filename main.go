@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -18,6 +19,7 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
 )
 
 type RunRecord struct {
@@ -25,6 +27,14 @@ type RunRecord struct {
 	SortBy    string         `json:"sort_by"`
 	Winner    TunnelResult   `json:"winner"`
 	Results   []TunnelResult `json:"results"`
+}
+
+func defaultWarpAccountPath() string {
+	dirs := resolveUserDirs()
+	if dirs.Config != "" {
+		return filepath.Join(dirs.Config, "account.json")
+	}
+	return "/tmp/warp-tuner-account.json"
 }
 
 func detectIPv6Available() bool {
@@ -436,7 +446,7 @@ func findConfInDir(dir string) string {
 	if err != nil {
 		return ""
 	}
-	preferred := []string{"wgcf-profile.conf", "warp.conf", "wg0.conf"}
+	preferred := []string{"wgcf-profile.conf", "conf", "wg0.conf"}
 	for _, name := range preferred {
 		p := filepath.Join(dir, name)
 		if info, err := os.Stat(p); err == nil && !info.IsDir() {
@@ -539,6 +549,125 @@ func importWGCFDir(targetConf string) (string, error) {
 	return targetConf, nil
 }
 
+func runRegisterSubcommand(args []string) int {
+	fs := flag.NewFlagSet("register", flag.ExitOnError)
+	acctFile := fs.String("account-file", defaultWarpAccountPath(), "Path to WARP account JSON")
+	licenseKey := fs.String("license", "", "Optional WARP+ license key to apply after registration")
+	force := fs.Bool("force", false, "Overwrite an existing account file")
+	asJSON := fs.Bool("json", false, "Print non-secret summary as JSON")
+	_ = fs.Parse(args)
+
+	if !*force {
+		if existing, err := LoadAccount(*acctFile); err == nil && existing.ID != "" {
+			if *asJSON {
+				_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+					"status":       "reused",
+					"account_file": *acctFile,
+					"account_id":   existing.ID,
+				})
+			} else {
+				fmt.Fprintf(os.Stderr, "[+] Reusing existing WARP account %s (%s)\n", existing.ID, *acctFile)
+			}
+			return 0
+		}
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	client := NewClient("", nil)
+	acct, err := client.Register(ctx)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		return 1
+	}
+
+	if strings.TrimSpace(*licenseKey) != "" {
+		updated, licErr := client.UpdateLicense(ctx, acct, *licenseKey)
+		if licErr != nil {
+			msg := RedactSecrets(licErr.Error(), *licenseKey, acct.AccessToken, acct.LicenseKey, acct.Interface.PrivateKey)
+			fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
+			return 1
+		}
+		acct = updated
+	}
+
+	if err := SaveAccountAtomic(*acctFile, acct); err != nil {
+		msg := RedactSecrets(err.Error(), acct.AccessToken, acct.LicenseKey, acct.Interface.PrivateKey)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
+		return 1
+	}
+
+	if *asJSON {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"status":       "registered",
+			"account_file": *acctFile,
+			"account_id":   acct.ID,
+			"type":         acct.Type,
+		})
+	} else {
+		fmt.Fprintf(os.Stderr, "[+] Registered WARP account %s -> %s\n", acct.ID, *acctFile)
+	}
+	return 0
+}
+
+func runGenerateSubcommand(args []string) int {
+	fs := flag.NewFlagSet("generate", flag.ExitOnError)
+	outputPath := fs.String("output", defaultWGConfigPath(), "Output WireGuard .conf path")
+	fs.StringVar(outputPath, "o", defaultWGConfigPath(), "Output WireGuard .conf path")
+	acctFile := fs.String("account-file", defaultWarpAccountPath(), "Path to WARP account JSON")
+	endpoint := fs.String("endpoint", DefaultEndpoint, "WireGuard Peer Endpoint (host:port)")
+	dnsRaw := fs.String("dns", strings.Join(DefaultDNS, ","), "Comma-separated DNS servers")
+	mtu := fs.Int("mtu", DefaultMTU, "WireGuard Interface MTU")
+	stripIPv6 := fs.Bool("strip-ipv6", false, "Remove IPv6 from Address, AllowedIPs, and DNS")
+	force := fs.Bool("force", false, "Overwrite existing output .conf")
+	asJSON := fs.Bool("json", false, "Print non-secret summary as JSON")
+	_ = fs.Parse(args)
+
+	acct, err := LoadAccount(*acctFile)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error loading account %s: %v\n", *acctFile, err)
+		return 1
+	}
+
+	var dns []string
+	for _, tok := range strings.Split(*dnsRaw, ",") {
+		if t := strings.TrimSpace(tok); t != "" {
+			dns = append(dns, t)
+		}
+	}
+
+	outPath, err := GenerateConfigFile(acct, GenerateOptions{
+		OutputPath: *outputPath,
+		Endpoint:   *endpoint,
+		DNS:        dns,
+		MTU:        *mtu,
+		StripIPv6:  *stripIPv6,
+		Force:      *force,
+	})
+	if err != nil {
+		msg := RedactSecrets(err.Error(), acct.AccessToken, acct.LicenseKey, acct.Interface.PrivateKey)
+		fmt.Fprintf(os.Stderr, "Error: %s\n", msg)
+		if errors.Is(err, ErrConfigExists) {
+			return 2
+		}
+		return 1
+	}
+
+	if *asJSON {
+		_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
+			"status":     "generated",
+			"output":     outPath,
+			"account_id": acct.ID,
+			"mtu":        *mtu,
+			"strip_ipv6": *stripIPv6,
+		})
+	} else {
+		fmt.Fprintf(os.Stderr, "[+] Generated WireGuard config -> %s\n", outPath)
+	}
+	return 0
+}
+
 func runDoctorSubcommand(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ExitOnError)
 	defaultConf := defaultWGConfigPath()
@@ -563,8 +692,15 @@ func runDoctorSubcommand(args []string) int {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "doctor" {
-		os.Exit(runDoctorSubcommand(os.Args[2:]))
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "register":
+			os.Exit(runRegisterSubcommand(os.Args[2:]))
+		case "generate":
+			os.Exit(runGenerateSubcommand(os.Args[2:]))
+		case "doctor":
+			os.Exit(runDoctorSubcommand(os.Args[2:]))
+		}
 	}
 
 	rescan := flag.Bool("rescan", false, "force a fresh Stage 1 scan instead of reusing cached Stage 1 results")
