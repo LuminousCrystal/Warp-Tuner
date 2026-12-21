@@ -18,8 +18,10 @@ Default WARP endpoints are often slow, congested, or outright blocked behind res
 ## Prerequisites
 
 > [!Important]
-> Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`. 
+> Make sure you already have a WireGuard WARP config ready (for example, generated via [WGCF](https://github.com/ViRb3/wgcf)) before running `wtune`.
+
 Native generating WARP config files are in the works 👀
+
 Make sure you have the required runtime tools installed:
   ~~~
     WireGuard tools (wg-quick)
