@@ -11,7 +11,7 @@ Default WARP endpoints are often slow, congested, or outright blocked behind res
 
 1. **Stage 1 (Endpoint Scan):** Scans `IP:PORT` pairs in parallel and ranks them by packet loss, latency, and jitter. Results are cached for 15 minutes at `~/.cache/warp-tuner/stage1.json` so you can inspect them or run Stage 2 without scanning again.
 2. **Stage 2 (Tunnel Check):** Tests the top candidates through an actual tunnel to verify connectivity, MTU, Cloudflare colo/location, and throughput.
-3. **Stage 3 (Apply):** Updates your WireGuard configuration only when you run with `sudo` and `--apply`.
+3. **Stage 3 (Apply):** Updates your WireGuard configuration with `sudo` and `--apply`.
 
 ---
 
