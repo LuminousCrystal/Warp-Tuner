@@ -58,3 +58,9 @@ git clone https://github.com/LuminousCrystal/Warp-Tuner.git
 cd Warp-Tuner
 go build -o wtune
 ```
+
+Optional: Install globally, run wtune from any directory, and clean up the source folder:
+```
+sudo install -m 0755 ~/Wireguard/Warp-Tuner/wtune /usr/local/bin/wtune
+rm -rf ~/Wireguard/Warp-Tuner
+```
